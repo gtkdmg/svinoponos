@@ -1,5 +1,9 @@
 # Дубли точек в базе (markers_merged.csv)
 
+> Пометка 2026-12-22: отчёт исторический. Python-версия с тех пор удалена, поэтому `tests/test_importer_merge.py`
+> и `importer.py`, на которые он ссылается, в репозитории больше нет. Сейчас сведение - в `rust/src/importer.rs`,
+> склейка - в `rust/src/markers.rs` (`dedupe`).
+
 Проверка 2026-12-20. Скрипты анализа не в репозитории; итог закреплён тестами `rust/tests/core.rs`
 (`dedupe_rules`, `dedupe_real_base`) и `tests/test_importer_merge.py`.
 
