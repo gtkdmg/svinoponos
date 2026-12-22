@@ -4,7 +4,12 @@
 //!   точки маршрута, цель и линия к ней; цель за краем — стрелка на ободе.
 //! Оба окна прозрачны для мыши, не берут фокус и сами не попадают в захват экрана.
 //! Показываются только после «Старт» и пока игра в фокусе.
+//!
+//! Окна рисуются сами по себе (deferred viewport): главное окно лишь кладёт в `Stage`, что показывать, а замеры
+//! позиции и курса приходят туда прямо из потока чтения экрана. Поэтому 60 кадров в секунду при повороте не
+//! заставляют перерисовывать всё главное окно.
 
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use egui::{Color32, Pos2, Shape, Stroke, ViewportBuilder, ViewportId, pos2, vec2};
@@ -134,10 +139,9 @@ pub struct ArrowInfo {
     pub paused: String,
 }
 
-/// Как часто перерисовывать наложения: быстрый поворот или полёт, спокойный шаг, стоим.
-const FRAME_FAST: Duration = Duration::from_millis(15);
+/// Как часто перерисовывать наложения: быстрый поворот или полёт, спокойный шаг; стоя — только по новому замеру.
+const FRAME_FAST: Duration = Duration::from_millis(16);
 const FRAME_SLOW: Duration = Duration::from_millis(33);
-const FRAME_STILL: Duration = Duration::from_millis(120);
 /// Скорость картинки (пикселей мини-карты в секунду), с которой нужны частые кадры.
 const FAST_PX: f64 = 40.0;
 
@@ -146,22 +150,147 @@ struct Smooth {
     x: Track,
     y: Track,
     heading: Track,
-    /// направление на цель: меняется медленно, сглаживается отдельно от поворота камеры
-    bearing: Option<f64>,
     fix_at: Option<Instant>,
 }
 
 impl Default for Smooth {
     fn default() -> Self {
-        Smooth { x: Track::position(), y: Track::position(), heading: Track::heading(), bearing: None, fix_at: None }
+        Smooth { x: Track::position(), y: Track::position(), heading: Track::heading(), fix_at: None }
     }
 }
 
-pub struct Overlays {
-    arrow_angle: f64,
-    last: Instant,
+/// Что показывает стрелка сейчас.
+struct ArrowShow {
+    info: ArrowInfo,
+    look: ArrowLook,
+    /// доля пути к направлению на цель за 1/60 с (настройка smoothing)
+    smoothing: f64,
+}
+
+/// Что показывает круг мини-карты сейчас.
+struct MapShow {
+    scene: SceneData,
+    /// ед. карты на точку окна и радиус круга в точках
+    k: f64,
+    r: f32,
+}
+
+/// Общее состояние наложений: пишут главное окно и поток чтения экрана, читают окна наложений.
+pub struct Stage {
     epoch: Instant,
     mm: Smooth,
+    /// направление на цель меняется медленно и сглаживается отдельно от поворота камеры
+    bearing: Option<f64>,
+    arrow_angle: f64,
+    arrow_drawn: Instant,
+    arrow: Option<ArrowShow>,
+    map: Option<MapShow>,
+    /// окно спит и ждёт замера: (стрелка, мини-карта)
+    asleep: [bool; 2],
+}
+
+impl Stage {
+    fn secs(&self, t: Instant) -> f64 {
+        t.saturating_duration_since(self.epoch).as_secs_f64()
+    }
+
+    /// Через сколько нужен следующий кадр; None — ничего не движется, разбудит новый замер.
+    fn next_frame(&self) -> Option<Duration> {
+        let s = &self.mm;
+        let turn = s.heading.moving();
+        let run = s.x.moving().hypot(s.y.moving()) / MAP_PER_PX as f64;
+        if turn > 6.0 || s.heading.behind() > 1.0 || run > FAST_PX {
+            Some(FRAME_FAST)
+        } else if turn > 1.0 || run > 1.0 || s.x.behind().hypot(s.y.behind()) > 1.5 {
+            Some(FRAME_SLOW)
+        } else {
+            None
+        }
+    }
+
+    /// Сдвинуть всё к моменту `now` — из любого окна: второе может быть выключено.
+    fn advance(&mut self, now: f64) -> (f64, f64, f64) {
+        (self.mm.x.step(now), self.mm.y.step(now), self.mm.heading.step(now))
+    }
+
+    /// Угол стрелки на экране для кадра сейчас.
+    fn arrow_step(&mut self) -> f64 {
+        let dt = self.arrow_drawn.elapsed().as_secs_f64().min(0.25);
+        self.arrow_drawn = Instant::now();
+        let (_, _, heading) = self.advance(self.secs(self.arrow_drawn));
+        let Some(a) = &self.arrow else { return self.arrow_angle };
+        let k = 1.0 - (1.0 - a.smoothing).powf(dt * 60.0);
+        if let Some(angle) = a.info.angle {
+            match a.info.bearing.filter(|_| a.info.has_heading && self.mm.heading.ready()) {
+                Some(b) => {
+                    let cur = self.bearing.unwrap_or(b);
+                    let cur = (cur + shortest_turn(cur, b) * k).rem_euclid(360.0);
+                    self.bearing = Some(cur);
+                    self.arrow_angle = (cur - heading).rem_euclid(360.0);
+                }
+                None => self.arrow_angle = (self.arrow_angle + shortest_turn(self.arrow_angle, angle) * k).rem_euclid(360.0),
+            }
+        }
+        self.arrow_angle
+    }
+}
+
+/// Вход для потока чтения экрана: замеры идут в наложения, минуя главное окно.
+#[derive(Clone)]
+pub struct Feed(Arc<Mutex<Stage>>);
+
+fn lock(m: &Mutex<Stage>) -> MutexGuard<'_, Stage> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Feed {
+    /// Привязка по улицам; `captured` — когда снят кадр мини-карты.
+    pub fn pose(&self, ctx: &egui::Context, x: f64, y: f64, heading: Option<f64>, captured: Instant) {
+        let mut g = lock(&self.0);
+        let at = g.secs(captured);
+        g.mm.x.measure(x, at);
+        g.mm.y.measure(y, at);
+        g.mm.fix_at = Some(Instant::now());
+        if let Some(h) = heading {
+            g.mm.heading.measure(h, at);
+        }
+        self.wake(ctx, g);
+    }
+
+    /// Курс по кольцу компаса — приходит каждый кадр.
+    pub fn heading(&self, ctx: &egui::Context, h: f64, captured: Instant) {
+        let mut g = lock(&self.0);
+        let at = g.secs(captured);
+        g.mm.heading.measure(h, at);
+        self.wake(ctx, g);
+    }
+
+    /// Разбудить спящие окна, если новый замер сдвинул картинку.
+    fn wake(&self, ctx: &egui::Context, mut g: MutexGuard<'_, Stage>) {
+        let s = &g.mm;
+        if s.heading.behind() < 0.6 && s.x.behind().hypot(s.y.behind()) < 1.5 {
+            return;
+        }
+        let asleep = std::mem::take(&mut g.asleep);
+        drop(g); // egui зовём без своей блокировки
+        for (on, id) in asleep.into_iter().zip([arrow_id(), mm_id()]) {
+            if on {
+                ctx.request_repaint_of(id);
+            }
+        }
+    }
+}
+
+fn arrow_id() -> ViewportId {
+    ViewportId::from_hash_of("arrow")
+}
+
+fn mm_id() -> ViewportId {
+    ViewportId::from_hash_of("minimap")
+}
+
+pub struct Overlays {
+    stage: Arc<Mutex<Stage>>,
     protected: Vec<&'static str>,
     /// окна, раз созданные, не закрываются до выхода: закрытие окна Windows сопровождает активацией
     /// главного окна — оно выскакивало поверх игры при открытии карты. Ненужное окно просто пустое.
@@ -175,7 +304,29 @@ pub struct Overlays {
 
 impl Default for Overlays {
     fn default() -> Self {
-        Overlays { arrow_angle: 0.0, last: Instant::now(), epoch: Instant::now(), mm: Smooth::default(), protected: vec![], arrow_at: None, mm_at: None, hwnds: vec![], arrow_applied: None }
+        let now = Instant::now();
+        let stage = Stage { epoch: now, mm: Smooth::default(), bearing: None, arrow_angle: 0.0, arrow_drawn: now, arrow: None, map: None, asleep: [false; 2] };
+        Overlays { stage: Arc::new(Mutex::new(stage)), protected: vec![], arrow_at: None, mm_at: None, hwnds: vec![], arrow_applied: None }
+    }
+}
+
+/// То же, что MinimapScene, но во владении: живёт между кадрами главного окна.
+pub struct SceneData {
+    pub markers: Arc<Vec<Marker>>,
+    pub collected: Arc<Vec<Marker>>,
+    pub target: Option<Marker>,
+    pub show_codes: bool,
+    pub map_tex: Option<egui::TextureId>,
+    pub map_size: (f64, f64),
+    pub map_opacity: f32,
+    pub circle: (f64, f64, f64),
+    pub style: super::markerstyle::MarkerStyle,
+}
+
+impl SceneData {
+    fn view(&self) -> MinimapScene<'_> {
+        MinimapScene { markers: &self.markers, collected: &self.collected, target: self.target.as_ref(), show_codes: self.show_codes, map_tex: self.map_tex,
+                       map_size: self.map_size, map_opacity: self.map_opacity, circle: self.circle, style: &self.style }
     }
 }
 
@@ -196,44 +347,14 @@ pub struct MinimapScene<'a> {
 }
 
 impl Overlays {
-    fn secs(&self, t: Instant) -> f64 {
-        t.saturating_duration_since(self.epoch).as_secs_f64()
-    }
-
-    /// Новая привязка по улицам; `captured` — когда снят кадр мини-карты.
-    pub fn set_pose(&mut self, x: f64, y: f64, heading: Option<f64>, captured: Instant) {
-        let at = self.secs(captured);
-        self.mm.x.measure(x, at);
-        self.mm.y.measure(y, at);
-        self.mm.fix_at = Some(Instant::now());
-        if let Some(h) = heading {
-            self.mm.heading.measure(h, at);
-        }
-    }
-
-    /// Курс по кольцу компаса — приходит каждый кадр.
-    pub fn set_heading(&mut self, h: f64, captured: Instant) {
-        let at = self.secs(captured);
-        self.mm.heading.measure(h, at);
-    }
-
-    /// Через сколько нужен следующий кадр наложений.
-    pub fn next_frame(&self) -> Duration {
-        let now = self.secs(Instant::now());
-        let s = &self.mm;
-        let turn = s.heading.speed(now).abs();
-        let run = s.x.speed(now).hypot(s.y.speed(now)) / MAP_PER_PX as f64;
-        if turn > 15.0 || s.heading.behind() > 1.0 || run > FAST_PX {
-            FRAME_FAST
-        } else if turn > 0.0 || run > 0.0 || s.x.behind().hypot(s.y.behind()) > 1.0 {
-            FRAME_SLOW
-        } else {
-            FRAME_STILL
-        }
+    pub fn feed(&self) -> Feed {
+        Feed(self.stage.clone())
     }
 
     pub fn reset(&mut self) {
-        self.mm = Smooth::default();
+        let mut g = lock(&self.stage);
+        g.mm = Smooth::default();
+        g.bearing = None;
     }
 
     fn protect(&mut self, title: &'static str) {
@@ -250,40 +371,24 @@ impl Overlays {
     }
 
     /// Пустое наложение прячем (без закрытия и без смены фокуса), нужное — показываем.
-    fn set_shown(&mut self, title: &'static str, show: bool) {
+    fn set_shown(&mut self, ctx: &egui::Context, title: &'static str, id: ViewportId, show: bool) {
         if let Some(e) = self.hwnds.iter_mut().find(|e| e.0 == title) {
             if e.2 != show {
                 winapi::show_no_activate(e.1, show);
                 e.2 = show;
+                ctx.request_repaint_of(id);
             }
+        } else {
+            // окно ещё создаётся: стили наложения нужно применить сразу, не дожидаясь обычного кадра
+            ctx.request_repaint_after(Duration::from_millis(5));
         }
     }
 
-    /// Вызывать каждый кадр главного окна; сами окна живут, пока вызывается.
-    pub fn show(&mut self, ctx: &egui::Context, game: Option<&GameWindow>, arrow: Option<(&ArrowInfo, &serde_json::Value)>,
-                mm: Option<&MinimapScene>) {
-        let dt = self.last.elapsed().as_secs_f64().min(0.1);
-        self.last = Instant::now();
-        let now = self.secs(self.last);
-        let (px, py, heading) = (self.mm.x.step(now, dt), self.mm.y.step(now, dt), self.mm.heading.step(now, dt));
+    /// Вызывать каждый кадр главного окна: обновить содержимое и место; рисуют себя окна сами.
+    pub fn show(&mut self, ctx: &egui::Context, game: Option<&GameWindow>, arrow: Option<(ArrowInfo, &serde_json::Value)>, mm: Option<SceneData>) {
         let ppp = ctx.pixels_per_point();
         let scale = game.map_or(1.0, |g| (g.w as f32 / 1920.0).min(g.h as f32 / 1080.0));
-        // стрелка
-        let arrow = arrow.zip(game);
-        if let Some(((info, cfg), game)) = arrow {
-            if let Some(a) = info.angle {
-                let k = 1.0 - (1.0 - cfg["smoothing"].as_f64().unwrap_or(0.25)).powf(dt * 60.0);
-                match info.bearing.filter(|_| info.has_heading && self.mm.heading.ready()) {
-                    // поворот камеры — сразу, сглаживается только направление на цель
-                    Some(b) => {
-                        let cur = self.mm.bearing.unwrap_or(b);
-                        let cur = (cur + shortest_turn(cur, b) * k).rem_euclid(360.0);
-                        self.mm.bearing = Some(cur);
-                        self.arrow_angle = (cur - heading).rem_euclid(360.0);
-                    }
-                    None => self.arrow_angle = (self.arrow_angle + shortest_turn(self.arrow_angle, a) * k).rem_euclid(360.0),
-                }
-            }
+        let arrow = arrow.zip(game).map(|((info, cfg), game)| {
             let look = ArrowLook::from_cfg(cfg);
             let sz = look.size() * ppp;
             let gx = game.x as f32 + game.w as f32 * look.pos.0 - sz.x / 2.0;
@@ -292,17 +397,29 @@ impl Overlays {
             let x = gx.clamp(game.x as f32, (game.x + game.w) as f32 - sz.x);
             let y = gy.clamp(game.y as f32, (game.y + game.h) as f32 - sz.y);
             self.arrow_at = Some(egui::Rect::from_min_size(pos2(x / ppp, y / ppp), look.size()));
-        }
+            ArrowShow { info, look, smoothing: cfg["smoothing"].as_f64().unwrap_or(0.25).clamp(0.01, 1.0) }
+        });
+        // круг над мини-картой
+        let map = mm.zip(game).map(|(scene, game)| {
+            let (cx, cy, r) = scene.circle;
+            let radius = r as f32 * scale;
+            let size = (2.0 * radius + 4.0).ceil();
+            let x = game.x as f32 + cx as f32 * scale - size / 2.0;
+            let y = game.y as f32 + cy as f32 * scale - size / 2.0;
+            self.mm_at = Some(egui::Rect::from_min_size(pos2(x / ppp, y / ppp), vec2(size / ppp, size / ppp)));
+            let k = MAP_PER_PX as f64 / scale as f64; // ед. карты на экранный пиксель
+            MapShow { scene, k: k * ppp as f64, r: radius / ppp }
+        });
+        let (arrow_on, map_on, repaint) = {
+            let mut g = lock(&self.stage);
+            let ready = g.mm.x.ready() && g.mm.heading.ready();
+            (g.arrow, g.map) = (arrow, map);
+            // спящие окна всё же обновляем вместе с главным: расстояние, цель, точки
+            (g.arrow.is_some(), g.map.is_some() && ready, std::mem::take(&mut g.asleep))
+        };
         if let Some(at) = self.arrow_at {
-            let what = arrow.map(|((info, cfg), _)| (info.clone(), ArrowLook::from_cfg(cfg)));
-            let angle = self.arrow_angle;
-            ctx.show_viewport_immediate(ViewportId::from_hash_of("arrow"), overlay_builder(ARROW_TITLE, at), |ui, _| {
-                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-                    if let Some((info, look)) = &what {
-                        paint_arrow(ui, info, angle, look);
-                    }
-                });
-            });
+            let stage = self.stage.clone();
+            ctx.show_viewport_deferred(arrow_id(), overlay_builder(ARROW_TITLE, at), move |ui, _| draw_arrow(ui, &stage));
             self.protect(ARROW_TITLE);
             if self.arrow_applied != Some(at.size()) {
                 // стиль или размер стрелки поменялись: окно пересоздаёт рамку — снова убираем её
@@ -313,37 +430,59 @@ impl Overlays {
                     self.arrow_applied = Some(at.size());
                 }
             }
-            self.set_shown(ARROW_TITLE, arrow.is_some());
-        }
-        // круг над мини-картой
-        let mm = mm.zip(game);
-        let mut view = None;
-        if let Some((scene, game)) = mm {
-            let (cx, cy, r) = scene.circle;
-            let radius = r as f32 * scale;
-            let size = (2.0 * radius + 4.0).ceil();
-            let x = game.x as f32 + cx as f32 * scale - size / 2.0;
-            let y = game.y as f32 + cy as f32 * scale - size / 2.0;
-            self.mm_at = Some(egui::Rect::from_min_size(pos2(x / ppp, y / ppp), vec2(size / ppp, size / ppp)));
-            let k = MAP_PER_PX as f64 / scale as f64; // ед. карты на экранный пиксель
-            if self.mm.x.ready() && self.mm.heading.ready() {
-                let stale = self.mm.fix_at.is_none_or(|t| t.elapsed().as_secs_f64() > 2.0);
-                view = Some((px, py, heading, stale, k * ppp as f64, radius / ppp));
-            }
+            self.set_shown(ctx, ARROW_TITLE, arrow_id(), arrow_on);
         }
         if let Some(at) = self.mm_at {
-            let scene = mm.map(|m| m.0);
-            ctx.show_viewport_immediate(ViewportId::from_hash_of("minimap"), overlay_builder(MM_TITLE, at), |ui, _| {
-                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-                    if let (Some(scene), Some((x, y, h, stale, k, r))) = (scene, view) {
-                        paint_minimap(ui, scene, x, y, h, k, r, stale);
-                    }
-                });
-            });
+            let stage = self.stage.clone();
+            ctx.show_viewport_deferred(mm_id(), overlay_builder(MM_TITLE, at), move |ui, _| draw_minimap(ui, &stage));
             self.protect(MM_TITLE);
-            self.set_shown(MM_TITLE, scene.is_some() && view.is_some());
+            self.set_shown(ctx, MM_TITLE, mm_id(), map_on);
+        }
+        for (on, id) in repaint.into_iter().zip([arrow_id(), mm_id()]) {
+            if on {
+                ctx.request_repaint_of(id);
+            }
         }
     }
+}
+
+/// Назначить следующий кадр окна или уснуть до нового замера.
+fn schedule(ui: &egui::Ui, g: &mut Stage, slot: usize, shown: bool) {
+    match g.next_frame() {
+        Some(d) if shown => ui.ctx().request_repaint_after(d),
+        _ => g.asleep[slot] = shown,
+    }
+}
+
+fn draw_arrow(ui: &mut egui::Ui, stage: &Mutex<Stage>) {
+    let t = Instant::now();
+    let mut g = lock(stage);
+    let angle = g.arrow_step();
+    egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+        if let Some(a) = &g.arrow {
+            paint_arrow(ui, &a.info, angle, &a.look);
+        }
+    });
+    let shown = g.arrow.is_some();
+    schedule(ui, &mut g, 0, shown);
+    crate::perf::STATS.add("стрелка·кадр", t.elapsed().as_secs_f64() * 1000.0);
+}
+
+fn draw_minimap(ui: &mut egui::Ui, stage: &Mutex<Stage>) {
+    let t = Instant::now();
+    let mut g = lock(stage);
+    let now = g.secs(t);
+    let (x, y, h) = g.advance(now);
+    let ready = g.mm.x.ready() && g.mm.heading.ready();
+    let stale = g.mm.fix_at.is_none_or(|t| t.elapsed().as_secs_f64() > 2.0);
+    egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+        if let Some(m) = g.map.as_ref().filter(|_| ready) {
+            paint_minimap(ui, &m.scene.view(), x, y, h, m.k, m.r, stale);
+        }
+    });
+    let shown = g.map.is_some() && ready;
+    schedule(ui, &mut g, 1, shown);
+    crate::perf::STATS.add("мини-карта·кадр", t.elapsed().as_secs_f64() * 1000.0);
 }
 
 fn overlay_builder(title: &str, at: egui::Rect) -> ViewportBuilder {

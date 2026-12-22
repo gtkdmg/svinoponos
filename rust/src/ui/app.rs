@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use super::anim;
 use super::map::{MapView, Scene};
-use super::overlay::{ArrowInfo, MinimapScene, Overlays};
+use super::overlay::{ArrowInfo, MinimapScene, Overlays, SceneData};
 use super::theme::{self, Kind, color, font, icon, size, space};
 use crate::autocollect::{AutoCollector, Context, Decision};
 use crate::config::{Config, EFFICIENT, UNCONFIRMED, UNCONFIRMED_STATUSES};
@@ -89,7 +89,7 @@ struct Listed {
     rev: u64,
     target: Option<i64>,
     at: Instant,
-    list: std::rc::Rc<Vec<Marker>>,
+    list: std::sync::Arc<Vec<Marker>>,
 }
 
 /// Сколько живёт собранный список: порядок зависит и от позиции, а она меняется каждый кадр.
@@ -193,8 +193,6 @@ pub struct App {
     /// счётчик изменений точек, отметок, фильтров и плана — по нему устаревают `lists`
     rev: u64,
     lists: std::cell::RefCell<HashMap<&'static str, Listed>>,
-    /// наложения сейчас рисуются часто — будить окно по новому замеру не нужно
-    awake: std::sync::Arc<std::sync::atomic::AtomicBool>,
     frames: u32,
     opts: Options,
     shot_sent: bool,
@@ -278,7 +276,6 @@ impl App {
             next_open: false,
             rev: 0,
             lists: Default::default(),
-            awake: Default::default(),
             frames: 0,
             opts,
             shot_sent: false,
@@ -510,20 +507,20 @@ impl App {
 
     /// Список точек для показа. Собирать его каждый кадр дорого (копии и сортировка сотен точек), поэтому он
     /// обновляется, когда что-то изменилось, и не реже раза в LIST_TTL.
-    fn listed(&self, slot: &'static str, build: impl FnOnce(&App) -> Vec<Marker>) -> std::rc::Rc<Vec<Marker>> {
+    fn listed(&self, slot: &'static str, build: impl FnOnce(&App) -> Vec<Marker>) -> std::sync::Arc<Vec<Marker>> {
         let target = self.target.as_ref().map(|m| m.id);
         if let Some(l) = self.lists.borrow().get(slot) {
             if l.rev == self.rev && l.target == target && l.at.elapsed() < LIST_TTL {
                 return l.list.clone();
             }
         }
-        let list = std::rc::Rc::new(build(self));
+        let list = std::sync::Arc::new(build(self));
         self.lists.borrow_mut().insert(slot, Listed { rev: self.rev, target, at: Instant::now(), list: list.clone() });
         list
     }
 
     /// Первые `n` точек очереди маршрута.
-    fn queue_list(&self, slot: &'static str, n: usize) -> std::rc::Rc<Vec<Marker>> {
+    fn queue_list(&self, slot: &'static str, n: usize) -> std::sync::Arc<Vec<Marker>> {
         self.listed(slot, |a| a.router.queue(&a.active(), a.pose.as_ref(), &a.postponed(), n).into_iter().cloned().collect())
     }
 
@@ -758,10 +755,15 @@ impl App {
         if let Engine::Starting(rx) = &self.engine {
             match rx.try_recv() {
                 Ok(Ok(reference)) => {
-                    // окно спит, пока ничего не движется; разбудить — только если оно и правда спит, иначе кадры задвоятся
-                    let (c, awake) = (ctx.clone(), self.awake.clone());
-                    let wake = move || if !awake.swap(true, std::sync::atomic::Ordering::Relaxed) { c.request_repaint() };
-                    self.engine = Engine::On(Worker::start_waking(self.cfg.data.clone(), Locator::new(reference, Geometry::default()), wake));
+                    // позиция и курс — прямо в наложения; главное окно будим только ради того, что ждать не должно
+                    let (c, feed) = (ctx.clone(), self.overlays.feed());
+                    let sink = move |e: &Event| match e {
+                        Event::Pose(p, _, captured) if p.source == "minimap" => feed.pose(&c, p.x, p.y, p.heading, *captured),
+                        Event::Heading(h, captured) => feed.heading(&c, *h, *captured),
+                        Event::Reward { .. } | Event::Focus(_) | Event::MinimapVisible(_) | Event::Uid(_) => c.request_repaint_of(egui::ViewportId::ROOT),
+                        _ => {}
+                    };
+                    self.engine = Engine::On(Worker::start_with(self.cfg.data.clone(), Locator::new(reference, Geometry::default()), sink));
                     self.say(t!("Чтение экрана включено — переключитесь в игру", "Screen reading is on: switch to the game").into());
                 }
                 Ok(Err(e)) => {
@@ -776,7 +778,9 @@ impl App {
             while let Ok(e) = w.events.try_recv() {
                 events.push(e);
             }
-            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            // в игре главное окно только обновляет цель и расстояние: наложения рисуются сами, срочное будит sink
+            let idle = if self.live.game == Some(true) { 200 } else { 120 };
+            ctx.request_repaint_after(std::time::Duration::from_millis(idle));
         }
         for e in events {
             self.on_event(e);
@@ -798,9 +802,6 @@ impl App {
                 if p.source == "fullmap" {
                     self.say(tf!("Позиция взята с экрана карты: {:.0}, {:.0}", "Position taken from the map screen: {:.0}, {:.0}", p.x, p.y));
                 }
-                if p.source == "minimap" {
-                    self.overlays.set_pose(p.x, p.y, p.heading, captured);
-                }
                 if self.pose_log.elapsed().as_millis() >= 250 || p.source == "fullmap" {
                     self.pose_log = Instant::now();
                     crate::perf::log(&format!("pose {:.1} {:.1} {:.1} {}", p.x, p.y, p.heading.unwrap_or(-1.0), p.source));
@@ -812,8 +813,7 @@ impl App {
                     self.retarget();
                 }
             }
-            Event::Heading(h, captured) => {
-                self.overlays.set_heading(h, captured);
+            Event::Heading(h, _) => {
                 if let Some(p) = self.pose.as_mut() {
                     p.heading = Some(h);
                 }
@@ -981,28 +981,20 @@ impl App {
         let arrow_on = win.is_some() && self.cfg_on("overlay");
         let mm_on = win.is_some() && self.cfg_on("minimap_overlay") && self.live.minimap != Some(false)
             && self.pose.as_ref().is_some_and(|p| p.source == "minimap");
-        let info = self.arrow_info();
         let arrow_cfg = self.cfg.data["overlay"].clone();
-        let route = if mm_on { self.queue_list("overlay", 60) } else { Default::default() };
-        let collected = if mm_on { self.listed("overlay-collected", App::collected_shown) } else { Default::default() };
-        let scene = MinimapScene {
-            markers: &route,
-            collected: &collected,
-            target: self.target.as_ref(),
+        let scene = mm_on.then(|| SceneData {
+            markers: self.queue_list("overlay", 60),
+            collected: self.listed("overlay-collected", App::collected_shown),
+            target: self.target.clone(),
             show_codes: self.cfg.nav().get("show_codes").and_then(Value::as_bool).unwrap_or(true),
             map_tex: self.map.texture_id(),
             map_size: (self.map.size().x as f64, self.map.size().y as f64),
             map_opacity: self.cfg.data["minimap_overlay"]["map_opacity"].as_f64().unwrap_or(0.35) as f32,
             circle: self.cfg.minimap_circle(),
-            style: &self.style,
-        };
-        self.overlays.show(ctx, win.as_ref(), arrow_on.then_some((&info, &arrow_cfg)), mm_on.then_some(&scene));
-        let next = self.overlays.next_frame();
-        let quick = (arrow_on || mm_on) && next < std::time::Duration::from_millis(100);
-        self.awake.store(quick, std::sync::atomic::Ordering::Relaxed);
-        if quick {
-            ctx.request_repaint_after(next);
-        }
+            style: self.style.clone(),
+        });
+        let arrow = arrow_on.then(|| (self.arrow_info(), &arrow_cfg));
+        self.overlays.show(ctx, win.as_ref(), arrow, scene);
     }
 
     fn hotkey_text(&self, key: &str) -> String {

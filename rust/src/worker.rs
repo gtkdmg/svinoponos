@@ -1,6 +1,6 @@
 //! Фоновое чтение экрана тремя независимыми потоками (как в Python-версии, с исправлениями из профилирования):
-//!   * позиция: мини-карта ~50 раз в секунду, курс по кольцу каждый кадр, привязка по улицам не чаще ~25 раз
-//!     в секунду, когда картинка изменилась (или раз в секунду);
+//!   * позиция: мини-карта ~25 раз в секунду, курс по кольцу каждый кадр, привязка по улицам, когда картинка
+//!     изменилась (или раз в секунду); плавность между замерами — дело показа (см. track);
 //!   * награды: дешёвое сравнение кадров ~10 раз в секунду, OCR только по новой строке; результат OCR
 //!     обрабатывается сразу, как только готов (без ожидания следующего шага цикла);
 //!   * UID: раз в 2 секунды, после подтверждения — раз в 20 секунд.
@@ -39,7 +39,7 @@ const VISIBLE_FRAMES: u32 = 2;
 pub const REWARD_PERIOD: Duration = Duration::from_millis(100);
 pub const IDLE_PERIOD: Duration = Duration::from_millis(120);
 /// Игрок стоит, но мини-карта видна: чаще, чем IDLE_PERIOD, иначе начало поворота заметно запаздывает.
-pub const STILL_PERIOD: Duration = Duration::from_millis(60);
+pub const STILL_PERIOD: Duration = Duration::from_millis(80);
 pub const IDLE_AFTER: f64 = 0.6;
 pub const SIGNATURE: usize = 48;
 pub const MOVED_DIFF: f32 = 2.0;
@@ -93,6 +93,22 @@ pub struct Worker {
     threads: Vec<JoinHandle<()>>,
 }
 
+/// Отправитель событий: в очередь главному окну и сразу — в `sink`.
+#[derive(Clone)]
+struct Events {
+    tx: Sender<Event>,
+    sink: Arc<dyn Fn(&Event) + Send + Sync>,
+}
+
+impl Events {
+    fn send(&self, e: Event) -> Result<(), std::sync::mpsc::SendError<Event>> {
+        let copy = e.clone();
+        let r = self.tx.send(e);
+        (self.sink)(&copy);
+        r
+    }
+}
+
 fn region_of(cfg: &Value, path: &[&str]) -> Option<Region> {
     let mut v = cfg;
     for p in path {
@@ -109,17 +125,18 @@ fn ms(since: Instant) -> f64 {
 impl Worker {
     /// cfg — снимок config.json; locator — с загруженной эталонной картой.
     pub fn start(cfg: Value, locator: Locator) -> Worker {
-        Worker::start_waking(cfg, locator, || {})
+        Worker::start_with(cfg, locator, |_| {})
     }
 
-    /// То же; `wake` зовётся, когда курс или позиция изменились, — окно может спать до этого момента.
-    pub fn start_waking(cfg: Value, locator: Locator, wake: impl Fn() + Send + 'static) -> Worker {
+    /// То же; `sink` видит каждое событие сразу, в потоке чтения, — чтобы наложения не ждали главного окна.
+    pub fn start_with(cfg: Value, locator: Locator, sink: impl Fn(&Event) + Send + Sync + 'static) -> Worker {
         let (tx, rx) = channel();
+        let tx = Events { tx, sink: Arc::new(sink) };
         let shared = Arc::new(Shared { running: AtomicBool::new(true), win: Mutex::new(None), hud_hidden: AtomicBool::new(false) });
         let mut threads = Vec::new();
         {
             let (s, t, c) = (shared.clone(), tx.clone(), cfg.clone());
-            threads.push(std::thread::Builder::new().name("position".into()).spawn(move || position_loop(s, t, c, locator, wake)).unwrap());
+            threads.push(std::thread::Builder::new().name("position".into()).spawn(move || position_loop(s, t, c, locator)).unwrap());
         }
         {
             let (s, t, c) = (shared.clone(), tx.clone(), cfg.clone());
@@ -221,13 +238,10 @@ impl MissBackoff {
     }
 }
 
-fn position_loop(sh: Arc<Shared>, tx: Sender<Event>, cfg: Value, mut loc: Locator, wake: impl Fn()) {
+fn position_loop(sh: Arc<Shared>, tx: Events, cfg: Value, mut loc: Locator) {
     winapi::lower_thread_priority(-1);
     let mut grabber = Grabber::new();
     let base = Duration::from_millis(cfg["capture"]["interval_ms"].as_u64().unwrap_or(40).max(16));
-    // курс дешёвый (~1,4 мс) и важнее всего для плавности — вдвое чаще привязки по улицам
-    let fast = (base / 2).max(Duration::from_millis(16));
-    let mut told: Option<(f64, f64, f64)> = None;
     let circle = &cfg["minimap_circle"];
     let (ccx, ccy, cr) = (
         circle["cx"].as_f64().unwrap_or(190.0) as f32,
@@ -329,7 +343,7 @@ fn position_loop(sh: Arc<Shared>, tx: Sender<Event>, cfg: Value, mut loc: Locato
                 last_activity = Instant::now();
             }
             let age = last_fix_at.map_or(f64::INFINITY, |t| t.elapsed().as_secs_f64());
-            let mut due = (changed && age >= base.as_secs_f64() * 0.9) || age >= FIX_MAX_AGE;
+            let mut due = changed || age >= FIX_MAX_AGE;
             let profile = if last_fix_ok { None } else { Some(radial_profile(&gray, cxs, cys, cr * s)) };
             if let Some(p) = &profile {
                 backoff.observe(p);
@@ -353,12 +367,7 @@ fn position_loop(sh: Arc<Shared>, tx: Sender<Event>, cfg: Value, mut loc: Locato
                 last_sig = Some(sig);
                 if let Some(p) = res.pose {
                     heading = p.heading;
-                    let new = (p.x, p.y, p.heading.unwrap_or(0.0));
                     let _ = tx.send(Event::Pose(p, res.score, captured));
-                    if told.is_none_or(|o| (o.0 - new.0).hypot(o.1 - new.1) > 1.0 || shortest_turn(o.2, new.2).abs() > 0.6) {
-                        told = Some(new);
-                        wake();
-                    }
                     let _ = tx.send(Event::State("tracking", res.status));
                     fixed = true;
                 } else {
@@ -369,10 +378,6 @@ fn position_loop(sh: Arc<Shared>, tx: Sender<Event>, cfg: Value, mut loc: Locato
                 if let Some(h) = h_now {
                     heading = Some(h);
                     let _ = tx.send(Event::Heading(h, captured));
-                    if told.is_none_or(|o| shortest_turn(o.2, h).abs() > 0.6) {
-                        told = Some((told.map_or(0.0, |o| o.0), told.map_or(0.0, |o| o.1), h));
-                        wake();
-                    }
                 }
             }
         }
@@ -410,7 +415,7 @@ fn position_loop(sh: Arc<Shared>, tx: Sender<Event>, cfg: Value, mut loc: Locato
             let _ = tx.send(Event::Perf(line));
         }
         let idle = last_activity.elapsed().as_secs_f64() > IDLE_AFTER;
-        let period = if mm_visible != Some(true) { IDLE_PERIOD } else if idle { STILL_PERIOD.max(fast) } else { fast };
+        let period = if mm_visible != Some(true) { IDLE_PERIOD } else if idle { STILL_PERIOD.max(base) } else { base };
         if let Some(rest) = period.checked_sub(t0.elapsed()) {
             std::thread::sleep(rest);
         }
@@ -441,7 +446,7 @@ struct Done {
     tries: usize,
 }
 
-fn reward_loop(sh: Arc<Shared>, tx: Sender<Event>, cfg: Value) {
+fn reward_loop(sh: Arc<Shared>, tx: Events, cfg: Value) {
     winapi::lower_thread_priority(-1);
     let regions: Vec<Region> = cfg["autocollect"]["regions"]
         .as_array()
@@ -624,7 +629,7 @@ pub fn uid_confirmations(cfg: &Value, known: bool) -> u32 {
     }
 }
 
-fn uid_loop(sh: Arc<Shared>, tx: Sender<Event>, cfg: Value) {
+fn uid_loop(sh: Arc<Shared>, tx: Events, cfg: Value) {
     winapi::lower_thread_priority(-2);
     let region = region_of(&cfg, &["regions", "uid"]).unwrap_or(Region::new(35, 1044, 175, 36));
     let mut known: std::collections::HashSet<String> = crate::profile::known_profiles(None).into_iter().collect();
