@@ -134,6 +134,13 @@ impl App {
             self.updates_start(ctx);
         }
         self.updates_poll(ctx);
+        // пока меняются файлы программы, окно не закрываем (крестик, Alt+F4): прерванная замена
+        // доводится при следующем запуске, но лучше её не прерывать вовсе
+        if let Upd::Working { prog, .. } = &self.upd.state
+            && prog.installing() && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            crate::perf::log("обновление: закрытие окна отложено до конца замены файлов");
+        }
         // мастер первого запуска открывается после ответа на вопрос о проверке обновлений, и только один раз
         if self.wizard_pending && !matches!(self.upd.state, Upd::Consent) && self.dialog.is_none() {
             self.wizard_pending = false;
@@ -267,11 +274,12 @@ impl App {
                         ui.label(theme::muted(text).size(font::SMALL));
                     }
                     ui.add_space(space::SM);
-                    // отменить можно только скачивание: замену файлов не прерываем
-                    let downloaded = total > 0 && done >= total;
-                    let cancelling = prog.cancel.load(Ordering::Relaxed);
-                    if ui.add_enabled_ui(!cancelling && !downloaded, |ui| theme::button(ui, Kind::Ghost, t!("Отмена", "Cancel"), None)).inner.clicked() {
-                        prog.cancel.store(true, Ordering::Relaxed);
+                    // отменить можно всё до замены файлов; замену не прерываем. Отменили — окно сразу
+                    // закрывается: даже если связь «зависла», фоновая задача до файлов программы не дойдёт
+                    if ui.add_enabled_ui(!prog.installing(), |ui| theme::button(ui, Kind::Ghost, t!("Отмена", "Cancel"), None)).inner.clicked()
+                        && prog.try_cancel() {
+                        crate::perf::log("обновление: отменено пользователем");
+                        next = Some(Upd::Idle);
                     }
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
                 }

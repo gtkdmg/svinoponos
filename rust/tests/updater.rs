@@ -273,6 +273,158 @@ fn install_failure_rolls_back() {
     }
 }
 
+/// Прервали на этапе копий (закрыли окно, отключили питание): программа остаётся прежней, копии убираются.
+#[test]
+fn interrupted_copy_is_undone_at_next_start() {
+    let t = tempfile::tempdir().unwrap();
+    let prog = t.path().join("prog");
+    let src = t.path().join("src");
+    program(&prog);
+    let files = release(&src);
+    // состояние «на середине этапа 1»: журнал, часть копий *.new
+    let upd = prog.join(updater::UPDATE_DIR);
+    fs::create_dir_all(&upd).unwrap();
+    let list: String = files.iter().map(|f| format!("{}\n", f.display())).collect();
+    fs::write(upd.join("installing.txt"), format!("copying\n{list}")).unwrap();
+    fs::write(prog.join("svinoponos.exe.new"), b"new exe").unwrap();
+    fs::write(prog.join("onnxruntime.dll.new"), b"half a dll").unwrap();
+
+    assert_eq!(updater::cleanup(&prog), 0);
+    assert_eq!(fs::read(prog.join("svinoponos.exe")).unwrap(), b"old exe");
+    assert_eq!(fs::read(prog.join("onnxruntime.dll")).unwrap(), b"old dll");
+    assert!(!prog.join("svinoponos.exe.new").exists());
+    assert!(!prog.join("onnxruntime.dll.new").exists());
+    assert!(!upd.exists());
+}
+
+/// Прервали на переименованиях: следующий запуск доделывает их, программа становится новой целиком,
+/// а не наполовину старой; старые файлы убираются.
+#[test]
+fn interrupted_swap_is_finished_at_next_start() {
+    let t = tempfile::tempdir().unwrap();
+    let prog = t.path().join("prog");
+    let src = t.path().join("src");
+    program(&prog);
+    let files = release(&src);
+    let upd = prog.join(updater::UPDATE_DIR);
+    fs::create_dir_all(&upd).unwrap();
+    fs::create_dir_all(prog.join("extra/sub")).unwrap();
+    let list: String = files.iter().map(|f| format!("{}\n", f.display())).collect();
+    fs::write(upd.join("installing.txt"), format!("replacing\n{list}")).unwrap();
+    // exe уже заменён; dll отложен в .old, но новый ещё не на месте (худший момент: dll нет вовсе);
+    // модель и новый файл ещё не тронуты
+    fs::rename(prog.join("svinoponos.exe"), prog.join("svinoponos.exe.old")).unwrap();
+    fs::write(prog.join("svinoponos.exe"), b"new exe").unwrap();
+    fs::rename(prog.join("onnxruntime.dll"), prog.join("onnxruntime.dll.old")).unwrap();
+    fs::write(prog.join("onnxruntime.dll.new"), b"new dll").unwrap();
+    fs::write(prog.join("models/det.onnx.new"), b"new model").unwrap();
+    fs::write(prog.join("extra/sub/notes.txt.new"), b"notes").unwrap();
+
+    assert_eq!(updater::cleanup(&prog), 0);
+    assert_eq!(fs::read(prog.join("svinoponos.exe")).unwrap(), b"new exe");
+    assert_eq!(fs::read(prog.join("onnxruntime.dll")).unwrap(), b"new dll");
+    assert_eq!(fs::read(prog.join("models/det.onnx")).unwrap(), b"new model");
+    assert_eq!(fs::read(prog.join("extra/sub/notes.txt")).unwrap(), b"notes");
+    assert_eq!(fs::read(prog.join("models/my_own.onnx")).unwrap(), b"user model");
+    assert_eq!(fs::read(prog.join("data/config.json")).unwrap(), b"user config");
+    for f in ["svinoponos.exe.old", "onnxruntime.dll.old", "models/det.onnx.old", "onnxruntime.dll.new", "models/det.onnx.new"] {
+        assert!(!prog.join(f).exists(), "{f}");
+    }
+    assert!(!upd.exists());
+}
+
+/// Обычная установка не оставляет ни журнала, ни копий *.new.
+#[test]
+fn install_leaves_no_journal_or_copies() {
+    let t = tempfile::tempdir().unwrap();
+    let prog = t.path().join("prog");
+    let src = t.path().join("src");
+    program(&prog);
+    let files = release(&src);
+    updater::install(&src, &prog, &files).unwrap();
+    assert!(!prog.join(updater::UPDATE_DIR).join("installing.txt").exists());
+    for f in &files {
+        let mut n = prog.join(f).into_os_string();
+        n.push(".new");
+        assert!(!PathBuf::from(n).exists(), "{}", f.display());
+    }
+}
+
+/// Список *.old хранится относительно папки программы: папку перенесли до перезапуска — уборка
+/// всё равно находит старые файлы.
+#[test]
+fn old_list_survives_moving_the_folder() {
+    let t = tempfile::tempdir().unwrap();
+    let prog = t.path().join("prog");
+    let src = t.path().join("src");
+    program(&prog);
+    let files = release(&src);
+    let olds = updater::install(&src, &prog, &files).unwrap();
+    updater::write_old_list(&prog.join(updater::UPDATE_DIR), &olds).unwrap();
+    let moved = t.path().join("moved");
+    fs::rename(&prog, &moved).unwrap();
+    assert_eq!(updater::cleanup(&moved), 0);
+    assert!(!moved.join("onnxruntime.dll.old").exists());
+    assert!(!moved.join("models/det.onnx.old").exists());
+}
+
+#[test]
+fn prerelease_numbers_compare_as_numbers() {
+    assert!(updater::is_newer("2.1.0-rc.10", "2.1.0-rc.9"));
+    assert!(!updater::is_newer("2.1.0-rc.9", "2.1.0-rc.10"));
+    assert!(updater::is_newer("2.1.0-rc.1.1", "2.1.0-rc.1"));
+    assert!(updater::is_newer("2.1.0-rc", "2.1.0-beta"));
+    assert!(updater::is_newer("2.1.0-beta", "2.1.0-3"));
+}
+
+#[test]
+fn trailing_dots_and_spaces_are_rejected() {
+    // Windows отрезал бы точку/пробел, и файл лёг бы в защищённую папку пользователя
+    for bad in ["data./config.json", "profiles /1.json", "SvinoPonos-2.1.0/data./config.json", "a/b. "] {
+        assert_eq!(updater::safe_rel_path(bad), None, "{bad}");
+    }
+    assert_eq!(updater::safe_rel_path("a/b.txt"), Some(PathBuf::from("a/b.txt")));
+}
+
+#[test]
+fn cancel_before_install_is_accepted() {
+    let p = updater::Progress::default();
+    assert!(!p.installing());
+    assert!(p.try_cancel());
+    assert!(p.cancel.load(std::sync::atomic::Ordering::Relaxed));
+}
+
+/// Прервали на переименованиях, а новой копии файла нет (её убрал антивирус): прежний файл,
+/// уже отложенный в .old, возвращается на место, а не удаляется как «старый».
+#[test]
+fn interrupted_swap_without_new_copy_keeps_the_old_file() {
+    let t = tempfile::tempdir().unwrap();
+    let prog = t.path().join("prog");
+    program(&prog);
+    let upd = prog.join(updater::UPDATE_DIR);
+    fs::create_dir_all(&upd).unwrap();
+    fs::write(upd.join("installing.txt"), "replacing\nonnxruntime.dll\n").unwrap();
+    fs::rename(prog.join("onnxruntime.dll"), prog.join("onnxruntime.dll.old")).unwrap();
+    assert_eq!(updater::cleanup(&prog), 0);
+    assert_eq!(fs::read(prog.join("onnxruntime.dll")).unwrap(), b"old dll");
+    assert!(!prog.join("onnxruntime.dll.old").exists());
+}
+
+/// Список *.old с «..» (подправленный руками) не выводит уборку за папку программы.
+#[test]
+fn old_list_cannot_escape_the_program_folder() {
+    let t = tempfile::tempdir().unwrap();
+    let prog = t.path().join("prog");
+    program(&prog);
+    fs::write(t.path().join("outside.old"), b"keep").unwrap();
+    let upd = prog.join(updater::UPDATE_DIR);
+    fs::create_dir_all(&upd).unwrap();
+    let abs_up = prog.join("..").join("outside.old");
+    fs::write(upd.join("old_files.txt"), format!("..\\outside.old\n../outside.old\n{}\n", abs_up.display())).unwrap();
+    assert_eq!(updater::cleanup(&prog), 0);
+    assert!(t.path().join("outside.old").exists());
+}
+
 #[test]
 fn cleanup_without_update_is_noop() {
     let t = tempfile::tempdir().unwrap();
