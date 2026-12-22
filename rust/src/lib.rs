@@ -27,6 +27,7 @@ pub mod perf;
 pub mod planner;
 pub mod pool;
 pub mod profile;
+pub mod track;
 pub mod winapi;
 pub mod ui;
 pub mod updater;

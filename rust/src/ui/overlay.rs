@@ -5,13 +5,14 @@
 //! Оба окна прозрачны для мыши, не берут фокус и сами не попадают в захват экрана.
 //! Показываются только после «Старт» и пока игра в фокусе.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use egui::{Color32, Pos2, Shape, Stroke, ViewportBuilder, ViewportId, pos2, vec2};
 
 use super::theme::{self, color};
 use crate::glossary;
 use crate::locator::MAP_PER_PX;
+use crate::track::Track;
 use crate::markers::Marker;
 use crate::navigation::shortest_turn;
 use crate::winapi::{self, GameWindow};
@@ -116,10 +117,6 @@ pub fn parse_hex(s: &str) -> Option<Color32> {
 pub fn to_hex(c: Color32) -> String {
     format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b())
 }
-/// ед. карты в секунду; быстрее — значит, привязка «прыгнула», а не игрок побежал
-const MAX_SPEED: f64 = 900.0;
-/// на сколько секунд вперёд догоняем движение между замерами
-const LEAD_MAX: f64 = 0.30;
 
 /// Что показывает стрелка.
 #[derive(Clone, Default)]
@@ -127,6 +124,8 @@ pub struct ArrowInfo {
     /// угол к цели относительно камеры, градусы; None — нет цели
     pub angle: Option<f64>,
     pub has_heading: bool,
+    /// направление на цель от севера, градусы
+    pub bearing: Option<f64>,
     pub stale: bool,
     pub distance: String,
     pub title: String,
@@ -135,23 +134,33 @@ pub struct ArrowInfo {
     pub paused: String,
 }
 
-#[derive(Default)]
+/// Как часто перерисовывать наложения: быстрый поворот или полёт, спокойный шаг, стоим.
+const FRAME_FAST: Duration = Duration::from_millis(15);
+const FRAME_SLOW: Duration = Duration::from_millis(33);
+const FRAME_STILL: Duration = Duration::from_millis(120);
+/// Скорость картинки (пикселей мини-карты в секунду), с которой нужны частые кадры.
+const FAST_PX: f64 = 40.0;
+
+/// Где игрок и куда смотрит — с предсказанием между замерами (см. track).
 struct Smooth {
-    have: bool,
-    x: f64,
-    y: f64,
-    heading: f64,
-    fx: f64,
-    fy: f64,
-    vx: f64,
-    vy: f64,
-    th: f64,
+    x: Track,
+    y: Track,
+    heading: Track,
+    /// направление на цель: меняется медленно, сглаживается отдельно от поворота камеры
+    bearing: Option<f64>,
     fix_at: Option<Instant>,
+}
+
+impl Default for Smooth {
+    fn default() -> Self {
+        Smooth { x: Track::position(), y: Track::position(), heading: Track::heading(), bearing: None, fix_at: None }
+    }
 }
 
 pub struct Overlays {
     arrow_angle: f64,
     last: Instant,
+    epoch: Instant,
     mm: Smooth,
     protected: Vec<&'static str>,
     /// окна, раз созданные, не закрываются до выхода: закрытие окна Windows сопровождает активацией
@@ -166,7 +175,7 @@ pub struct Overlays {
 
 impl Default for Overlays {
     fn default() -> Self {
-        Overlays { arrow_angle: 0.0, last: Instant::now(), mm: Smooth::default(), protected: vec![], arrow_at: None, mm_at: None, hwnds: vec![], arrow_applied: None }
+        Overlays { arrow_angle: 0.0, last: Instant::now(), epoch: Instant::now(), mm: Smooth::default(), protected: vec![], arrow_at: None, mm_at: None, hwnds: vec![], arrow_applied: None }
     }
 }
 
@@ -187,32 +196,40 @@ pub struct MinimapScene<'a> {
 }
 
 impl Overlays {
-    /// Новая привязка по улицам: по двум последним замерам считаем скорость и чуть «догоняем» игрока вперёд
-    /// (между замерами 0,1–0,3 с, без этого картинка всегда отстаёт).
-    pub fn set_pose(&mut self, x: f64, y: f64, heading: Option<f64>) {
-        let now = Instant::now();
-        let s = &mut self.mm;
-        let Some(h) = heading.or(s.have.then_some(s.th)) else { return };
-        if !s.have {
-            (s.x, s.y, s.heading) = (x, y, h);
-        }
-        let dt = s.fix_at.map_or(f64::INFINITY, |t| now.duration_since(t).as_secs_f64());
-        if s.have && dt > 0.02 && dt < 0.6 {
-            let (mut vx, mut vy) = ((x - s.fx) / dt, (y - s.fy) / dt);
-            if vx.hypot(vy) > MAX_SPEED {
-                (vx, vy) = (0.0, 0.0);
-            }
-            s.vx = 0.5 * s.vx + 0.5 * vx;
-            s.vy = 0.5 * s.vy + 0.5 * vy;
-        } else {
-            (s.vx, s.vy) = (0.0, 0.0);
-        }
-        (s.fx, s.fy, s.fix_at, s.th, s.have) = (x, y, Some(now), h, true);
+    fn secs(&self, t: Instant) -> f64 {
+        t.saturating_duration_since(self.epoch).as_secs_f64()
     }
 
-    /// Курс по кольцу компаса — приходит каждый кадр, поворот без задержки.
-    pub fn set_heading(&mut self, h: f64) {
-        self.mm.th = h;
+    /// Новая привязка по улицам; `captured` — когда снят кадр мини-карты.
+    pub fn set_pose(&mut self, x: f64, y: f64, heading: Option<f64>, captured: Instant) {
+        let at = self.secs(captured);
+        self.mm.x.measure(x, at);
+        self.mm.y.measure(y, at);
+        self.mm.fix_at = Some(Instant::now());
+        if let Some(h) = heading {
+            self.mm.heading.measure(h, at);
+        }
+    }
+
+    /// Курс по кольцу компаса — приходит каждый кадр.
+    pub fn set_heading(&mut self, h: f64, captured: Instant) {
+        let at = self.secs(captured);
+        self.mm.heading.measure(h, at);
+    }
+
+    /// Через сколько нужен следующий кадр наложений.
+    pub fn next_frame(&self) -> Duration {
+        let now = self.secs(Instant::now());
+        let s = &self.mm;
+        let turn = s.heading.speed(now).abs();
+        let run = s.x.speed(now).hypot(s.y.speed(now)) / MAP_PER_PX as f64;
+        if turn > 15.0 || s.heading.behind() > 1.0 || run > FAST_PX {
+            FRAME_FAST
+        } else if turn > 0.0 || run > 0.0 || s.x.behind().hypot(s.y.behind()) > 1.0 {
+            FRAME_SLOW
+        } else {
+            FRAME_STILL
+        }
     }
 
     pub fn reset(&mut self) {
@@ -247,6 +264,8 @@ impl Overlays {
                 mm: Option<&MinimapScene>) {
         let dt = self.last.elapsed().as_secs_f64().min(0.1);
         self.last = Instant::now();
+        let now = self.secs(self.last);
+        let (px, py, heading) = (self.mm.x.step(now, dt), self.mm.y.step(now, dt), self.mm.heading.step(now, dt));
         let ppp = ctx.pixels_per_point();
         let scale = game.map_or(1.0, |g| (g.w as f32 / 1920.0).min(g.h as f32 / 1080.0));
         // стрелка
@@ -254,7 +273,16 @@ impl Overlays {
         if let Some(((info, cfg), game)) = arrow {
             if let Some(a) = info.angle {
                 let k = 1.0 - (1.0 - cfg["smoothing"].as_f64().unwrap_or(0.25)).powf(dt * 60.0);
-                self.arrow_angle = (self.arrow_angle + shortest_turn(self.arrow_angle, a) * k).rem_euclid(360.0);
+                match info.bearing.filter(|_| info.has_heading && self.mm.heading.ready()) {
+                    // поворот камеры — сразу, сглаживается только направление на цель
+                    Some(b) => {
+                        let cur = self.mm.bearing.unwrap_or(b);
+                        let cur = (cur + shortest_turn(cur, b) * k).rem_euclid(360.0);
+                        self.mm.bearing = Some(cur);
+                        self.arrow_angle = (cur - heading).rem_euclid(360.0);
+                    }
+                    None => self.arrow_angle = (self.arrow_angle + shortest_turn(self.arrow_angle, a) * k).rem_euclid(360.0),
+                }
             }
             let look = ArrowLook::from_cfg(cfg);
             let sz = look.size() * ppp;
@@ -298,20 +326,9 @@ impl Overlays {
             let y = game.y as f32 + cy as f32 * scale - size / 2.0;
             self.mm_at = Some(egui::Rect::from_min_size(pos2(x / ppp, y / ppp), vec2(size / ppp, size / ppp)));
             let k = MAP_PER_PX as f64 / scale as f64; // ед. карты на экранный пиксель
-            // сглаживание и упреждение (как в Python, только по реальному времени кадра)
-            let s = &mut self.mm;
-            if s.have {
-                let lead = s.fix_at.map_or(0.0, |t| {
-                    let a = t.elapsed().as_secs_f64();
-                    if a > 0.6 { 0.0 } else { a.min(LEAD_MAX) }
-                });
-                let (tx, ty) = (s.fx + s.vx * lead, s.fy + s.vy * lead);
-                let a = 1.0 - (1.0f64 - 0.55).powf(dt * 30.0);
-                s.x += (tx - s.x) * a;
-                s.y += (ty - s.y) * a;
-                let b = 1.0 - (1.0f64 - 0.7).powf(dt * 30.0);
-                s.heading = (s.heading + shortest_turn(s.heading, s.th) * b).rem_euclid(360.0);
-                view = Some((s.x, s.y, s.heading, s.fix_at.is_none_or(|t| t.elapsed().as_secs_f64() > 2.0), k * ppp as f64, radius / ppp));
+            if self.mm.x.ready() && self.mm.heading.ready() {
+                let stale = self.mm.fix_at.is_none_or(|t| t.elapsed().as_secs_f64() > 2.0);
+                view = Some((px, py, heading, stale, k * ppp as f64, radius / ppp));
             }
         }
         if let Some(at) = self.mm_at {

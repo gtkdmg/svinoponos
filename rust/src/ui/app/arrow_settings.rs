@@ -40,6 +40,7 @@ impl App {
         let info = ArrowInfo {
             angle: Some((t * 40.0) % 360.0),
             has_heading: true,
+            bearing: None,
             stale: false,
             distance: "48 м".into(),
             title: t!("Обычный сундук", "Basic chest").into(),

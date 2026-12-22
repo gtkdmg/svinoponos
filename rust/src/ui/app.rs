@@ -84,6 +84,17 @@ impl QueueView {
     }
 }
 
+/// Готовый список точек и при каких условиях он собран.
+struct Listed {
+    rev: u64,
+    target: Option<i64>,
+    at: Instant,
+    list: std::rc::Rc<Vec<Marker>>,
+}
+
+/// Сколько живёт собранный список: порядок зависит и от позиции, а она меняется каждый кадр.
+const LIST_TTL: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// Сколько секунд видно уведомление; с кнопкой «Отменить» — дольше, чтобы успеть нажать.
 const TOAST_SECS: f32 = 4.0;
 const TOAST_UNDO_SECS: f32 = 6.0;
@@ -179,6 +190,11 @@ pub struct App {
     toast: Option<Toast>,
     /// в карточке цели раскрыт список следующих остановок
     next_open: bool,
+    /// счётчик изменений точек, отметок, фильтров и плана — по нему устаревают `lists`
+    rev: u64,
+    lists: std::cell::RefCell<HashMap<&'static str, Listed>>,
+    /// наложения сейчас рисуются часто — будить окно по новому замеру не нужно
+    awake: std::sync::Arc<std::sync::atomic::AtomicBool>,
     frames: u32,
     opts: Options,
     shot_sent: bool,
@@ -260,6 +276,9 @@ impl App {
             pose_log: Instant::now(),
             toast: None,
             next_open: false,
+            rev: 0,
+            lists: Default::default(),
+            awake: Default::default(),
             frames: 0,
             opts,
             shot_sent: false,
@@ -469,6 +488,7 @@ impl App {
             return;
         }
         self.dirty = false;
+        self.rev += 1;
         self.state = self.markers.iter().map(|m| (m.id, self.st(m.id))).collect();
         let mut names: Vec<String> = self.cfg.presets().into_iter().map(|(n, _)| n).collect();
         if let Some(i) = names.iter().position(|n| n == EFFICIENT) {
@@ -486,6 +506,25 @@ impl App {
         self.pool = self.pool_for(&self.preset());
         self.ensure_plan();
         self.retarget();
+    }
+
+    /// Список точек для показа. Собирать его каждый кадр дорого (копии и сортировка сотен точек), поэтому он
+    /// обновляется, когда что-то изменилось, и не реже раза в LIST_TTL.
+    fn listed(&self, slot: &'static str, build: impl FnOnce(&App) -> Vec<Marker>) -> std::rc::Rc<Vec<Marker>> {
+        let target = self.target.as_ref().map(|m| m.id);
+        if let Some(l) = self.lists.borrow().get(slot) {
+            if l.rev == self.rev && l.target == target && l.at.elapsed() < LIST_TTL {
+                return l.list.clone();
+            }
+        }
+        let list = std::rc::Rc::new(build(self));
+        self.lists.borrow_mut().insert(slot, Listed { rev: self.rev, target, at: Instant::now(), list: list.clone() });
+        list
+    }
+
+    /// Первые `n` точек очереди маршрута.
+    fn queue_list(&self, slot: &'static str, n: usize) -> std::rc::Rc<Vec<Marker>> {
+        self.listed(slot, |a| a.router.queue(&a.active(), a.pose.as_ref(), &a.postponed(), n).into_iter().cloned().collect())
     }
 
     /// Остановки после текущей цели, в порядке обхода.
@@ -535,6 +574,7 @@ impl App {
         let Some((sig, rx)) = &self.plan_job else { return };
         if let Ok(plan) = rx.try_recv() {
             self.router.set_plan(&plan.order);
+            self.rev += 1;
             self.plan_sig = Some(sig.clone());
             self.plan = Some(plan);
             self.plan_job = None;
@@ -718,7 +758,10 @@ impl App {
         if let Engine::Starting(rx) = &self.engine {
             match rx.try_recv() {
                 Ok(Ok(reference)) => {
-                    self.engine = Engine::On(Worker::start(self.cfg.data.clone(), Locator::new(reference, Geometry::default())));
+                    // окно спит, пока ничего не движется; разбудить — только если оно и правда спит, иначе кадры задвоятся
+                    let (c, awake) = (ctx.clone(), self.awake.clone());
+                    let wake = move || if !awake.swap(true, std::sync::atomic::Ordering::Relaxed) { c.request_repaint() };
+                    self.engine = Engine::On(Worker::start_waking(self.cfg.data.clone(), Locator::new(reference, Geometry::default()), wake));
                     self.say(t!("Чтение экрана включено — переключитесь в игру", "Screen reading is on: switch to the game").into());
                 }
                 Ok(Err(e)) => {
@@ -733,7 +776,7 @@ impl App {
             while let Ok(e) = w.events.try_recv() {
                 events.push(e);
             }
-            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
         }
         for e in events {
             self.on_event(e);
@@ -756,7 +799,7 @@ impl App {
                     self.say(tf!("Позиция взята с экрана карты: {:.0}, {:.0}", "Position taken from the map screen: {:.0}, {:.0}", p.x, p.y));
                 }
                 if p.source == "minimap" {
-                    self.overlays.set_pose(p.x, p.y, p.heading);
+                    self.overlays.set_pose(p.x, p.y, p.heading, captured);
                 }
                 if self.pose_log.elapsed().as_millis() >= 250 || p.source == "fullmap" {
                     self.pose_log = Instant::now();
@@ -769,8 +812,8 @@ impl App {
                     self.retarget();
                 }
             }
-            Event::Heading(h) => {
-                self.overlays.set_heading(h);
+            Event::Heading(h, captured) => {
+                self.overlays.set_heading(h, captured);
                 if let Some(p) = self.pose.as_mut() {
                     p.heading = Some(h);
                 }
@@ -886,6 +929,7 @@ impl App {
         };
         match &self.pose {
             Some(p) => {
+                info.bearing = Some(bearing(p.x, p.y, m.x, m.y));
                 info.angle = Some(relative_angle(bearing(p.x, p.y, m.x, m.y), p.heading));
                 info.has_heading = p.heading.is_some();
                 info.stale = self.live.last_fix.is_none_or(|t| t.elapsed().as_secs_f64() > 3.0);
@@ -939,13 +983,8 @@ impl App {
             && self.pose.as_ref().is_some_and(|p| p.source == "minimap");
         let info = self.arrow_info();
         let arrow_cfg = self.cfg.data["overlay"].clone();
-        let route: Vec<Marker> = if mm_on {
-            let active = self.active();
-            self.router.queue(&active, self.pose.as_ref(), &self.postponed(), 60).into_iter().cloned().collect()
-        } else {
-            vec![]
-        };
-        let collected = if mm_on { self.collected_shown() } else { vec![] };
+        let route = if mm_on { self.queue_list("overlay", 60) } else { Default::default() };
+        let collected = if mm_on { self.listed("overlay-collected", App::collected_shown) } else { Default::default() };
         let scene = MinimapScene {
             markers: &route,
             collected: &collected,
@@ -958,8 +997,11 @@ impl App {
             style: &self.style,
         };
         self.overlays.show(ctx, win.as_ref(), arrow_on.then_some((&info, &arrow_cfg)), mm_on.then_some(&scene));
-        if arrow_on || mm_on {
-            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        let next = self.overlays.next_frame();
+        let quick = (arrow_on || mm_on) && next < std::time::Duration::from_millis(100);
+        self.awake.store(quick, std::sync::atomic::Ordering::Relaxed);
+        if quick {
+            ctx.request_repaint_after(next);
         }
     }
 
@@ -1424,8 +1466,7 @@ impl App {
         }
         theme::search_field(ui, &mut self.search, t!("Поиск: #2401, код, район, подсказка", "Search: #2401, code, district, hint"));
         let list: Vec<Marker> = if self.queue_view == QueueView::Remaining {
-            let active = self.active();
-            self.router.queue(&active, self.pose.as_ref(), &self.postponed(), QUEUE_LIMIT).into_iter().cloned().collect()
+            self.queue_list("queue", QUEUE_LIMIT).to_vec()
         } else {
             let want = self.queue_view.state();
             self.pool.iter().filter(|m| self.state.get(&m.id).map(String::as_str) == Some(want)).take(QUEUE_LIMIT).cloned().collect()
@@ -1484,27 +1525,26 @@ impl App {
 
     /// Карта в скруглённой панели: плавающие кнопки (масштаб, «ко мне», слои) и строка состояния внизу.
     fn map_panel(&mut self, ui: &mut egui::Ui) {
-        let route: Vec<Marker> = if self.router.mode == "nearest" {
+        let route = if self.router.mode == "nearest" {
             // «Ближайшая точка»: линия только через ближайшие остановки цепочкой, без всего плана
-            self.nearest_chain(super::map::NEAR_STOPS)
+            self.listed("map-chain", |a| a.nearest_chain(super::map::NEAR_STOPS))
         } else {
-            let active = self.active();
-            self.router.queue(&active, self.pose.as_ref(), &self.postponed(), super::map::NEAR_STOPS * 40).into_iter().cloned().collect()
+            self.queue_list("map", super::map::NEAR_STOPS * 40)
         };
         let show_codes = self.cfg.nav().get("show_codes").and_then(Value::as_bool).unwrap_or(true);
         // взятые скрываются переключателем «Показывать взятые» (в очереди «Взято» они остаются)
-        let shown: Vec<Marker>;
         // слой карты: «Оба» — все точки; иначе только выбранный слой (текущая цель видна всегда)
         let layer = self.nav_str("layer");
         let keep_collected = self.show_collected();
         let target_id = self.target.as_ref().map(|m| m.id);
-        shown = self
-            .pool
-            .iter()
-            .filter(|m| layer.is_empty() || m.layer == layer || Some(m.id) == target_id)
-            .filter(|m| keep_collected || self.state.get(&m.id).map(String::as_str) != Some("collected"))
-            .cloned()
-            .collect();
+        let shown = self.listed("map-points", |a| {
+            a.pool
+                .iter()
+                .filter(|m| layer.is_empty() || m.layer == layer || Some(m.id) == target_id)
+                .filter(|m| keep_collected || a.state.get(&m.id).map(String::as_str) != Some("collected"))
+                .cloned()
+                .collect()
+        });
         let markers: &[Marker] = &shown;
         // плавающие кнопки: их области карта не принимает за щелчок по точке
         let area = ui.available_rect_before_wrap();

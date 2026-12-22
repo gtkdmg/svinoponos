@@ -108,7 +108,7 @@ fn main() {
                 pose = Some(p);
                 last_fix = Instant::now();
             }
-            Event::Heading(h) => {
+            Event::Heading(h, _) => {
                 if let Some(p) = pose.as_mut() {
                     p.heading = Some(h);
                 }
