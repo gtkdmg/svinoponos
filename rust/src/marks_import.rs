@@ -104,6 +104,24 @@ fn num_or_str(v: &Value) -> Option<String> {
     }
 }
 
+/// Похоже на данные трекера: есть раздел `map` или `categories`, или большинство записей — точки трекера
+/// (`category`, `x`, `y`) без признаков прогресса (`done`, `collected`, `state`, статус вроде «взято»;
+/// статус трекера «verified» — не прогресс).
+fn is_tracker_data(d: &Value, items: &[Value]) -> bool {
+    if let Some(o) = d.as_object() {
+        if o.get("map").is_some_and(Value::is_object) || o.get("categories").is_some_and(Value::is_array) {
+            return true;
+        }
+    }
+    let tracker_like = items.iter().filter(|it| {
+        let Some(o) = it.as_object() else { return false };
+        let progress = ["done", "collected", "state"].iter().any(|k| o.contains_key(*k))
+            || o.get("status").and_then(Value::as_str).and_then(status_word).is_some();
+        o.contains_key("category") && o.contains_key("x") && o.contains_key("y") && !progress
+    }).count();
+    !items.is_empty() && tracker_like * 2 > items.len()
+}
+
 fn from_json(d: &Value) -> (Vec<Entry>, String) {
     let mut out = Vec::new();
     if let Some(o) = d.as_object() {
@@ -131,6 +149,11 @@ fn from_json(d: &Value) -> (Vec<Entry>, String) {
         Value::Object(o) => o.values().find_map(|v| v.as_array().cloned()).unwrap_or_default(),
         _ => vec![],
     };
+    // markers.json трекера — база точек, а не прогресс: без этой проверки бралась первая таблица
+    // (номера категорий или все точки) и отмечалась как «взято»
+    if is_tracker_data(d, &items) {
+        return (out, "файл точек трекера, а не прогресс — ничего не отмечено".into());
+    }
     for it in items {
         match &it {
             Value::String(_) | Value::Number(_) => out.push(Entry::id(num_or_str(&it).unwrap(), "collected")),

@@ -653,11 +653,8 @@ impl App {
             }
             Event::Uid(u) => self.switch_profile(&u),
             Event::UidUnreadable => {}
-            Event::Pose(p, _) => {
-                self.trail.push_back((Instant::now(), p.clone()));
-                while self.trail.front().is_some_and(|(t, _)| t.elapsed().as_secs_f64() > TRAIL_SECS) {
-                    self.trail.pop_front();
-                }
+            Event::Pose(p, _, captured) => {
+                crate::autocollect::push_trail(&mut self.trail, captured, p.clone(), TRAIL_SECS);
                 if p.source == "fullmap" {
                     self.say(tf!("Позиция взята с экрана карты: {:.0}, {:.0}", "Position taken from the map screen: {:.0}, {:.0}", p.x, p.y));
                 }

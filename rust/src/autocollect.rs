@@ -9,6 +9,18 @@ use crate::markers::Marker;
 use crate::navigation::PlayerPose;
 use crate::{exploration, glossary};
 
+/// Добавить позицию в историю для автоотметки и убрать слишком старые. Время — момент снятия
+/// кадра, а не обработки события: окно программы в фоне может разбирать события с опозданием,
+/// а уведомления о наградах тоже несут время кадра. Старые позиции убираются по тому же времени
+/// кадра (относительно новой позиции): по часам вся опоздавшая пачка «старая», и вместе с ней ушли
+/// бы позиции, нужные автоотметке.
+pub fn push_trail(trail: &mut std::collections::VecDeque<(Instant, PlayerPose)>, captured: Instant, pose: PlayerPose, keep_secs: f64) {
+    trail.push_back((captured, pose));
+    while trail.front().is_some_and(|(t, _)| captured.saturating_duration_since(*t).as_secs_f64() > keep_secs) {
+        trail.pop_front();
+    }
+}
+
 /// Позиция по мини-карте не обновлялась дольше этого — обычно игрок в помещении.
 pub const STALE_AFTER: f64 = 2.5;
 

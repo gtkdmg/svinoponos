@@ -70,6 +70,7 @@ fn recorded_frames_match_python_sift() {
 }
 
 #[test]
+#[ignore = "нужны скриншоты мини-карты, которых нет в репозитории; запуск: cargo test -- --include-ignored"]
 fn tracking_finds_hard_frame() {
     // мини-карту почти целиком закрывает подсвеченное здание: по всей карте не найти, но рядом с прошлой
     // позицией (кадр 10 секунд назад, ~100 ед.) — находится, как в игре
@@ -150,6 +151,7 @@ fn crop_of(p: &std::path::Path) -> (Frame, f32, f32, f32) {
 }
 
 #[test]
+#[ignore = "нужны скриншоты мини-карты, которых нет в репозитории; запуск: cargo test -- --include-ignored"]
 fn ambiguous_minimap_gives_no_position() {
     // вторая запись в игре: в здании мини-карта показывает свою схему, а на другом кадре её наполовину
     // закрывает окно консоли — совпадения есть (0.45–0.63), но такие же почти везде, позиции быть не должно
@@ -178,6 +180,7 @@ fn ambiguous_minimap_gives_no_position() {
 }
 
 #[test]
+#[ignore = "нужны скриншоты мини-карты, которых нет в репозитории; запуск: cargo test -- --include-ignored"]
 fn fullmap_screen_gives_position() {
     // экран большой карты (M) с разным приближением и с открытой панелью места; эталон — Python (SIFT)
     let dir = root().join("docs/screens/rec");

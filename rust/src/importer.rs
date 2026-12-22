@@ -926,7 +926,9 @@ pub fn merge(rows: &mut Vec<Row>, pts: &[Point]) -> MergeInfo {
     let mut by_src: HashMap<(String, String), usize> = HashMap::new();
     let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
     for (i, r) in rows.iter().enumerate() {
-        by_id.insert(r.id(), i);
+        // повтор id в базе: берём первую запись, как load_markers (и как поиск при пометке «пропала
+        // с трекера»); раньше брался последний, и точка могла привязаться не к той строке
+        by_id.entry(r.id()).or_insert(i);
     }
     for (i, r) in rows.iter().enumerate() {
         if !r.get("gg_id").is_empty() {
@@ -1307,15 +1309,27 @@ static CODE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(?:code\W*(\
 static ANY4_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(\d{4})\b").unwrap());
 static GG_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z]+").unwrap());
 
-pub fn hint_code(r: &Row) -> Option<String> {
-    let hint = r.get("hint");
+/// Где в подсказке стоит код сейфа: (начало, конец) в байтах.
+fn code_span(hint: &str, type_id: &str) -> Option<(usize, usize)> {
     if let Some(c) = CODE_RE.captures(hint) {
-        return c.get(1).or(c.get(2)).map(|m| m.as_str().to_string());
+        return c.get(1).or(c.get(2)).map(|m| (m.start(), m.end()));
     }
-    if r.get("type_id") == "5" {
-        return ANY4_RE.captures(hint).map(|c| c[1].to_string());
+    if type_id == "5" {
+        return ANY4_RE.captures(hint).and_then(|c| c.get(1)).map(|m| (m.start(), m.end()));
     }
     None
+}
+
+pub fn hint_code(r: &Row) -> Option<String> {
+    let hint = r.get("hint");
+    code_span(hint, r.get("type_id")).map(|(a, b)| hint[a..b].to_string())
+}
+
+/// Подсказка с другим кодом: заменяется ровно то место, где `hint_code` нашёл код. Раньше код
+/// заменялся поиском подстроки, и смена «1234» задевала «12345» в той же подсказке. None — кода нет.
+pub fn set_hint_code(hint: &str, type_id: &str, new: &str) -> Option<String> {
+    let (a, b) = code_span(hint, type_id)?;
+    Some(format!("{}{new}{}", &hint[..a], &hint[b..]))
 }
 
 fn append(s: &str, add: &str) -> String {
@@ -1341,7 +1355,7 @@ pub fn apply_codes(rows: &mut [Row], codes: &LifeCodes) -> Vec<String> {
                 continue;
             }
             let hint = match &old {
-                Some(o) => r.get("hint").replace(o.as_str(), code),
+                Some(_) => set_hint_code(r.get("hint"), r.get("type_id"), code).unwrap_or_else(|| r.get("hint").to_string()),
                 None => append(r.get("hint"), &format!("Code: {code}")),
             };
             r.set("hint", hint);

@@ -93,7 +93,7 @@ fn main() {
                 profile = Profile::open(&u, None).ok();
             }
             Event::UidUnreadable => {}
-            Event::Pose(p, score) => {
+            Event::Pose(p, score, _) => {
                 // каждые 250 мс — в журнал (для сверки с записью экрана по времени), в консоль — только заметные сдвиги
                 if p.source == "fullmap" {
                     say(&format!("Позиция с экрана карты: {:.0}, {:.0} (совпадение {score:.2})", p.x, p.y));
