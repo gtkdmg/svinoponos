@@ -1491,7 +1491,8 @@ impl eframe::App for App {
         while let Ok(id) = self.hk_rx.try_recv() {
             self.on_hotkey(id);
         }
-        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z)) {
+        // Ctrl+Z в поле ввода (поиск и т. п.) — отмена текста, а не последней отметки в профиле
+        if !ctx.text_edit_focused() && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z)) {
             self.undo();
         }
         self.sync_hotkeys(&ctx);

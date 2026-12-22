@@ -58,8 +58,17 @@ impl PerfStats {
     }
 }
 
+/// Больше этого журнал не растёт: при запуске он уходит в `svinoponos_rust.old.log` (прежний такой
+/// заменяется), и пишется новый. Иначе журнал (позиция 4 раза в секунду, распознанный текст) рос бы
+/// бесконечно — около мегабайта за час игры.
+const LOG_LIMIT: u64 = 10 * 1024 * 1024;
+
 static LOG: LazyLock<Mutex<Option<std::fs::File>>> = LazyLock::new(|| {
-    let p = crate::paths::app_dir().join("svinoponos_rust.log");
+    let dir = crate::paths::app_dir();
+    let p = dir.join("svinoponos_rust.log");
+    if std::fs::metadata(&p).is_ok_and(|m| m.len() > LOG_LIMIT) {
+        let _ = std::fs::rename(&p, dir.join("svinoponos_rust.old.log"));
+    }
     Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(p).ok())
 });
 

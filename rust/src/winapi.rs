@@ -271,6 +271,34 @@ mod imp {
         }
     }
 
+    /// Занять именованный мьютекс «одна копия программы». true — заняли (он держится до выхода из
+    /// процесса: дескриптор намеренно не закрываем), false — его держит другая запущенная копия.
+    pub fn acquire_single_instance(name: &str) -> bool {
+        use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let h = CreateMutexW(std::ptr::null(), 0, wide.as_ptr());
+            if h.is_null() {
+                return true; // не вышло создать — не мешаем запуску
+            }
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                CloseHandle(h);
+                return false;
+            }
+            true
+        }
+    }
+
+    /// Создать очередь сообщений потока. Windows заводит её только при первом обращении к сообщениям,
+    /// а без очереди PostThreadMessageW(WM_QUIT) не доходит — и поток, ждущий в GetMessageW, не
+    /// завершится (так было, когда все горячие клавиши — кнопки мыши и RegisterHotKey не вызывался).
+    pub fn ensure_queue() {
+        unsafe {
+            let mut msg: MSG = std::mem::zeroed();
+            PeekMessageW(&mut msg, std::ptr::null_mut(), WM_USER, WM_USER, PM_NOREMOVE);
+        }
+    }
+
     pub fn thread_id() -> u32 {
         unsafe { GetCurrentThreadId() }
     }
@@ -335,6 +363,10 @@ mod imp {
             None
         }
     }
+    pub fn ensure_queue() {}
+    pub fn acquire_single_instance(_name: &str) -> bool {
+        true
+    }
     pub fn thread_id() -> u32 {
         0
     }
@@ -349,7 +381,7 @@ mod imp {
 }
 
 pub use imp::{Grabber, exclude_from_capture, foreground_game_window, keep_topmost, key_down, make_overlay, show_no_activate, own_window_by_title, lower_process_priority,
-              lower_thread_priority, set_dpi_awareness};
+              lower_thread_priority, set_dpi_awareness, acquire_single_instance};
 
 impl Grabber {
     /// Область эталона 1920×1080, пересчитанная под окно игры.
@@ -399,6 +431,7 @@ impl HotkeyListener {
         let msg_thread = std::thread::Builder::new()
             .name("hotkeys".into())
             .spawn(move || {
+                imp::ensure_queue();
                 let mut registered = Vec::new();
                 let mut polled = Vec::new();
                 let mut failed = Vec::new();
@@ -427,7 +460,9 @@ impl HotkeyListener {
             })
             .expect("поток горячих клавиш");
         let (tid, polled, failed) = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap_or((0, vec![], vec![]));
-        let mut threads = vec![msg_thread];
+        // поток не ответил за 2 с — номера его потока нет, остановить его нечем: не ждём его при
+        // остановке (иначе окно зависло бы на join), он завершится вместе с программой
+        let mut threads = if tid != 0 { vec![msg_thread] } else { vec![] };
         let polled_ids = polled.iter().map(|p| p.0).collect();
         if !polled.is_empty() {
             let stop2 = stop.clone();

@@ -50,9 +50,48 @@ fn ask_migration(from: &std::path::Path, to: &std::path::Path, missing: Option<&
         == rfd::MessageDialogResult::Yes
 }
 
+/// Одна копия программы: две копии писали бы один журнал «взято» и затирали отметки друг друга
+/// (сохраняет та, что последней), а горячие клавиши срабатывали бы в обеих. Ждём до 10 с: после
+/// обновления новая версия запускается, пока старая ещё закрывается. Не дождались — спрашиваем,
+/// а не запрещаем: прежняя копия могла зависнуть при закрытии (окна уже нет), или это вторая
+/// копия программы в другой папке со своими данными. true — запускаемся.
+fn single_instance() -> bool {
+    const NAME: &str = "Local\\SvinoPonos-single-instance";
+    for _ in 0..40 {
+        if winapi::acquire_single_instance(NAME) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    let ru = svinoponos::i18n::resolve("auto") != "en";
+    let (title, text) = if ru {
+        ("SvinoPonos уже запущен",
+         "SvinoPonos, похоже, уже открыт (окно может быть свёрнуто).\n\n\
+          Две копии с одними и теми же данными затирают отметки «взято» друг друга.\n\n\
+          Всё равно запустить ещё одну? Выберите «Да», если прежнее окно уже закрыто, а программа \
+          всё ещё висит в диспетчере задач, или если это копия программы в другой папке.")
+    } else {
+        ("SvinoPonos is already running",
+         "SvinoPonos seems to be open already (its window may be minimised).\n\n\
+          Two copies using the same data overwrite each other's collected marks.\n\n\
+          Start another one anyway? Choose “Yes” if the previous window is already closed but the app \
+          is still listed in Task Manager, or if this is a copy of the app in another folder.")
+    };
+    rfd::MessageDialog::new()
+        .set_title(title)
+        .set_description(text)
+        .set_buttons(rfd::MessageButtons::YesNo)
+        .set_level(rfd::MessageLevel::Warning)
+        .show()
+        == rfd::MessageDialogResult::Yes
+}
+
 fn main() -> eframe::Result {
     // снимок окна для проверки вида — без вопросов
     if arg("--screenshot").is_none() {
+        if !single_instance() {
+            return Ok(());
+        }
         svinoponos::paths::set_migration_prompt(ask_migration);
     }
     winapi::set_dpi_awareness();
