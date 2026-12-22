@@ -98,7 +98,18 @@ impl Config {
             Ok(user) if user.is_object() => {
                 let defs = defaults();
                 self.data = merge(&defs, &user);
-                if self.migrate(&defs) {
+                // разделы, которые должны быть объектами («navigation», «regions»…), а в файле стали
+                // чем-то другим (правили руками): берём по умолчанию, иначе программа упала бы при запуске
+                let mut fixed = false;
+                if let Some(d) = defs.as_object() {
+                    for (k, dv) in d {
+                        if dv.is_object() && !self.data[k].is_object() {
+                            self.data[k] = dv.clone();
+                            fixed = true;
+                        }
+                    }
+                }
+                if self.migrate(&defs) || fixed {
                     let _ = self.save();
                 }
             }
@@ -147,10 +158,8 @@ impl Config {
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let tmp = self.path.with_extension("tmp");
         let text = serde_json::to_string_pretty(&self.data).map_err(std::io::Error::other)?;
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, &self.path)
+        crate::paths::write_atomic(&self.path, text.as_bytes())
     }
 
     pub fn region(&self, name: &str) -> Option<Region> {

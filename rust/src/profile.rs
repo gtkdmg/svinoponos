@@ -67,9 +67,7 @@ pub struct Profile {
 }
 
 fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path)
+    paths::write_atomic(path, text.as_bytes())
 }
 
 impl Profile {
@@ -154,7 +152,7 @@ impl Profile {
         self.save()?;
         let dest = self.backups_dir();
         std::fs::create_dir_all(&dest)?;
-        let target = dest.join(format!("{}-{}.json", self.uid, stamp()));
+        let target = paths::unique_path(dest.join(format!("{}-{}.json", self.uid, stamp())));
         std::fs::copy(&self.path, &target)?;
         let mut old = self.backups();
         old.reverse(); // по возрастанию
@@ -187,7 +185,8 @@ impl Profile {
 
     pub fn restore(&mut self, backup: &Path) -> std::io::Result<()> {
         self.backup()?; // текущее тоже сохраняем, чтобы восстановление можно было откатить
-        std::fs::copy(backup, &self.path)?;
+        // через надёжную запись: сбой посередине не оставит профиль обрезанным
+        paths::write_atomic(&self.path, &std::fs::read(backup)?)?;
         self.undo.clear();
         self.redo.clear();
         self.states.clear();

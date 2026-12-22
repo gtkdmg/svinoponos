@@ -451,3 +451,70 @@ fn bundled_data_unpacks_on_a_new_computer() {
     // второй запуск ничего не перезаписывает
     assert!(svinoponos::paths::ensure_bundled_data().is_empty());
 }
+
+/// Раздел конфига, который должен быть объектом, а в файле стал числом (правили руками), —
+/// программа берёт его по умолчанию, а не падает при запуске.
+#[test]
+fn config_with_broken_section_does_not_crash() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("config.json");
+    std::fs::write(&p, r#"{"navigation": 5, "regions": "x"}"#).unwrap();
+    let c = Config::open(p.clone());
+    assert!(!c.nav().is_empty());
+    assert!(c.region("minimap").is_some());
+    // исправленный файл сохранён
+    let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    assert!(saved["navigation"].is_object());
+}
+
+/// Надёжная запись: временный файл не остаётся, содержимое целиком.
+#[test]
+fn atomic_write_and_unique_backup_names() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("a.json");
+    svinoponos::paths::write_atomic(&p, b"one").unwrap();
+    svinoponos::paths::write_atomic(&p, b"two").unwrap();
+    assert_eq!(std::fs::read(&p).unwrap(), b"two");
+    assert!(!d.path().join("a.json.tmp").exists());
+
+    // две копии за одну секунду не затирают друг друга
+    let b = d.path().join("base.bak-20261222-101010.csv");
+    assert_eq!(svinoponos::paths::unique_path(b.clone()), b);
+    std::fs::write(&b, b"1").unwrap();
+    assert_eq!(svinoponos::paths::unique_path(b.clone()), d.path().join("base.bak-20261222-101010_2.csv"));
+    let m = d.path().join("map.bak-20261222-101010");
+    std::fs::create_dir(&m).unwrap();
+    assert_eq!(svinoponos::paths::unique_path(m), d.path().join("map.bak-20261222-101010_2"));
+}
+
+/// Нелепый размер карты с сайта (миллиарды тайлов) отбрасывается, а не вешает проверку карты.
+#[test]
+fn absurd_tracker_map_size_is_rejected() {
+    use svinoponos::importer::tracker_map;
+    let ok = serde_json::json!({"map": {"width": 6144, "height": 4096, "tileSize": 1024, "tiles": "/t/{x}_{y}.webp"}});
+    let t = tracker_map(&ok).unwrap();
+    assert_eq!((t.width, t.height, t.tile), (6144.0, 4096.0, 1024));
+    for bad in [
+        serde_json::json!({"map": {"width": 1e9, "height": 4096, "tileSize": 1024}}),
+        serde_json::json!({"map": {"width": 6144, "height": 4096, "tileSize": 1}}),
+        serde_json::json!({"map": {"width": -1, "height": 4096, "tileSize": 1024}}),
+        serde_json::json!({"map": {"width": 6144, "height": 4096, "tileSize": 0}}),
+    ] {
+        assert!(tracker_map(&bad).is_none(), "{bad}");
+    }
+}
+
+/// Две копии профиля за одну секунду: вторая не затирает первую и в списке идёт первой (новая).
+#[test]
+fn two_backups_in_one_second_keep_order() {
+    let d = tempfile::tempdir().unwrap();
+    let mut p = Profile::open("4000000000", Some(d.path().to_path_buf())).unwrap();
+    p.set_status(1, "collected", true).unwrap();
+    let a = p.backup().unwrap();
+    p.set_status(2, "collected", true).unwrap();
+    let b = p.backup().unwrap();
+    assert_ne!(a, b);
+    let list = p.backups();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0], b, "{list:?}");
+}

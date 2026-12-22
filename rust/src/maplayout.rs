@@ -291,9 +291,9 @@ pub fn shift_markers_csv(path: &Path, dx: f64, dy: f64) -> Result<(usize, PathBu
     }
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
     let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "markers".into());
-    let backup = path.with_file_name(format!("{stem}.before-shift-{stamp}.csv"));
+    let backup = crate::paths::unique_path(path.with_file_name(format!("{stem}.before-shift-{stamp}.csv")));
     std::fs::copy(path, &backup).map_err(|e| format!("{}: {e}", backup.display()))?;
-    std::fs::write(path, out).map_err(|e| format!("{}: {e}", path.display()))?;
+    crate::paths::write_atomic(path, &out).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok((n, backup))
 }
 

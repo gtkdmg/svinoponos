@@ -336,10 +336,10 @@ impl App {
                     ui.add(egui::Label::new(t!(
                         "Программа ничего не скачивает. Она читает только сохранённые в ваших браузерах (Chrome, Edge, \
                          Яндекс, Opera, Brave, Vivaldi, Firefox) страницы silverpalacetracker, вики (silverpalacegame.wiki) \
-                         и silverpalace.life — остальной кэш не открывается.",
+                         и silverpalace.life. У остальных записей кэша смотрится только адрес, чтобы их пропустить; их содержимое не читается.",
                         "Nothing is downloaded. The app reads only the pages of silverpalacetracker, the wiki \
                          (silverpalacegame.wiki) and silverpalace.life that your browsers (Chrome, Edge, \
-                         Yandex, Opera, Brave, Vivaldi, Firefox) have already cached; the rest of the cache is not opened.")).wrap());
+                         Yandex, Opera, Brave, Vivaldi, Firefox) have already cached. For other cache entries only the address is checked so they can be skipped; their contents are not read.")).wrap());
                     ui.add_space(space::XS);
                     // напоминание: каждый сайт даёт своё, одного трекера мало
                     ui.label(egui::RichText::new(t!("Перед обновлением откройте все три сайта — нажмите на ссылку, страница откроется в браузере:", "Before updating, open all three sites: click a link to open the page in your browser:")).strong());
@@ -618,8 +618,8 @@ fn about_view(ui: &mut egui::Ui, keep: &mut bool) {
          "Does not read or change game memory, sends no keys or commands to the game, and saves no frames."),
         ("Сама в интернет не ходит. Исключение — проверка обновлений на GitHub, и только если вы её разрешили.",
          "Never goes online by itself. The only exception is the GitHub update check, and only if you allowed it."),
-        ("Обновляет точки по вашей команде из кэша браузера, только со страниц трёх сайтов карт. Остальной кэш не открывается.",
-         "Updates markers on your command from the browser cache, only from the pages of three map sites. The rest of the cache is not opened."),
+        ("Обновляет точки по вашей команде из кэша браузера, только со страниц трёх сайтов карт. Содержимое остального кэша не читается.",
+         "Updates markers on your command from the browser cache, only from the pages of three map sites. The contents of the rest of the cache are not read."),
     ] {
         ui.add(egui::Label::new(theme::muted(tf!("• {ru}", "• {en}"))).wrap());
     }
