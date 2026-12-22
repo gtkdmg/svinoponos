@@ -127,17 +127,31 @@ pub fn set_migration_prompt(f: MigrationPrompt) {
 
 /// Выбор папки без SVINOPONOS_HOME — один раз за запуск; заодно переезд из прежней папки.
 fn choice() -> &'static Choice {
-    CHOICE.get_or_init(|| {
-        let legacy = legacy_dir();
-        let (dir, portable) = select_app_dir(None, &program_dir(), &legacy);
-        let migration = if portable {
-            migration_source(&legacy, &dir)
-                .filter(|s| PROMPT.get().is_none_or(|ask| ask(&s.from, &dir, s.missing.as_deref())))
-                .map(|s| migrate_from(&s.from, &legacy, &dir))
-        } else {
-            None
-        };
-        Choice { dir, portable, migration }
+    CHOICE.get_or_init(|| choose_dir(&program_dir(), &legacy_dir(), PROMPT.get().copied()))
+}
+
+/// Папка данных для программы из `prog` и переезд в неё из прежней папки `legacy`.
+/// exe из папки сборки Cargo (тесты, build-скрипты, cargo run) данные не переносит и записку
+/// ПЕРЕЕХАЛО.txt не трогает: иначе следующая распакованная копия пойдёт за данными в кэш сборки.
+fn choose_dir(prog: &Path, legacy: &Path, prompt: Option<MigrationPrompt>) -> Choice {
+    let (dir, portable) = select_app_dir(None, prog, legacy);
+    let migration = if portable && !in_cargo_target(prog) {
+        migration_source(legacy, &dir)
+            .filter(|s| prompt.is_none_or(|ask| ask(&s.from, &dir, s.missing.as_deref())))
+            .map(|s| migrate_from(&s.from, legacy, &dir))
+    } else {
+        None
+    };
+    Choice { dir, portable, migration }
+}
+
+/// Лежит ли папка внутри папки сборки Cargo (target, в том числе свой CARGO_TARGET_DIR): Cargo кладёт
+/// в её корень CACHEDIR.TAG со своей подписью. Так распознаются и target\release, и deps с тестами,
+/// и OUT_DIR build-скриптов (target\release\build\<пакет>-<хэш>\out).
+pub fn in_cargo_target(dir: &Path) -> bool {
+    dir.ancestors().any(|a| {
+        std::fs::read_to_string(a.join("CACHEDIR.TAG"))
+            .is_ok_and(|t| t.starts_with("Signature: 8a477f597d28d172789f06886806bc55") && t.to_lowercase().contains("cargo"))
     })
 }
 
@@ -563,6 +577,63 @@ mod tests {
         assert_eq!(migrate_legacy(&old, &new).unwrap().copied, 1);
         // настроек так и не появилось, но записка уже указывает сюда
         assert!(migrate_legacy(&old, &new).is_none());
+    }
+
+    fn cargo_tag(dir: &Path) {
+        put(&dir.join("CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55\n\
+             # This file is a cache directory tag created by cargo.\n");
+    }
+
+    #[test]
+    fn cargo_target_dirs_are_recognised() {
+        let t = tempfile::tempdir().unwrap();
+        let target = t.path().join("rust").join("target");
+        cargo_tag(&target);
+        let out = target.join("release").join("build").join("svinoponos-0123abcd").join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        assert!(in_cargo_target(&out));
+        assert!(in_cargo_target(&target.join("release").join("deps")));
+        assert!(in_cargo_target(&target.join("release")));
+        // распакованная программа и rust_bin — не папка сборки
+        assert!(!in_cargo_target(&t.path().join("rust_bin")));
+        // чужой CACHEDIR.TAG без подписи Cargo не в счёт
+        put(&t.path().join("other").join("CACHEDIR.TAG"), "something else");
+        assert!(!in_cargo_target(&t.path().join("other").join("x")));
+    }
+
+    #[test]
+    fn no_migration_from_cargo_build_dir() {
+        let t = tempfile::tempdir().unwrap();
+        let legacy = t.path().join("legacy");
+        let last = t.path().join("rust_bin").join(DATA_FOLDER);
+        put(&last.join("config.json"), "{}");
+        put(&legacy.join("profiles").join("1.json"), "old");
+        put(&legacy.join(MOVED_NOTE), &format!("moved:\r\n{}\r\n", last.display()));
+        let note = std::fs::read(legacy.join(MOVED_NOTE)).unwrap();
+        let target = t.path().join("rust").join("target");
+        cargo_tag(&target);
+        // OUT_DIR build-скрипта и deps с тестами: данных не переносим, записку не трогаем
+        for prog in [target.join("release").join("build").join("svinoponos-0123abcd").join("out"), target.join("release").join("deps")] {
+            std::fs::create_dir_all(&prog).unwrap();
+            let c = choose_dir(&prog, &legacy, None);
+            assert!(c.migration.is_none());
+            assert!(!prog.join(DATA_FOLDER).join("config.json").exists());
+            assert_eq!(std::fs::read(legacy.join(MOVED_NOTE)).unwrap(), note);
+        }
+        // а распакованная копия переезжает как обычно — из папки по записке
+        let prog = t.path().join("SvinoPonos-2.1.5");
+        std::fs::create_dir_all(&prog).unwrap();
+        let c = choose_dir(&prog, &legacy, None);
+        assert_eq!(c.migration.map(|m| m.from), Some(last));
+        assert_eq!(moved_target(&legacy), Some(prog.join(DATA_FOLDER)));
+    }
+
+    /// Сам процесс тестов запущен из target\…\deps: выбор папки при таком запуске не должен
+    /// ни переносить данные, ни переписывать ПЕРЕЕХАЛО.txt (проверяем на настоящем current_exe).
+    #[test]
+    fn running_from_cargo_target_never_migrates() {
+        let prog = program_dir();
+        assert!(in_cargo_target(&prog), "тесты должны идти из папки сборки Cargo: {}", prog.display());
     }
 
     #[test]

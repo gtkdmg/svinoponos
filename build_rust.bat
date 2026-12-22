@@ -40,6 +40,11 @@ if exist "%ORTSRC%\onnxruntime.dll" (
   echo [--] onnxruntime.dll нет ни в rust\ort, ни в rust_bin: распознавание не заработает >> "%LOG%"
 )
 set "SVINOPONOS_ORT=%BIN%\onnxruntime.dll"
+rem тесты и проверки ниже — со своей временной папкой данных: без неё программа из rust_bin
+rem (или из target) перенесла бы данные пользователя и переписала записку ПЕРЕЕХАЛО.txt
+set "SVINOPONOS_HOME=%TEMP%\svinoponos-build-check"
+if exist "%SVINOPONOS_HOME%" rmdir /s /q "%SVINOPONOS_HOME%"
+mkdir "%SVINOPONOS_HOME%"
 set "SVINOPONOS_MODELS=%BIN%\models"
 echo ---- тесты >> "%LOG%"
 rem тесты с моделями OCR и скриншотами помечены #[ignore] (на чистой копии их нечем запускать) — здесь запускаем и их
@@ -59,6 +64,8 @@ echo ---- Windows: захват, окно, клавиши >> "%LOG%"
 echo ---- окно: снимок в rust_ui_shot.png >> "%LOG%"
 "%BIN%\svinoponos.exe" --screenshot "%ROOT%rust_ui_shot.png" --size 1600x940 >> "%LOG%" 2>&1
 if exist "%ROOT%rust_ui_shot.png" (echo [OK]   снимок окна готов >> "%LOG%") else (echo [FAIL] снимок окна не получился >> "%LOG%")
+if exist "%SVINOPONOS_HOME%" rmdir /s /q "%SVINOPONOS_HOME%"
+set "SVINOPONOS_HOME="
 echo ---- упаковка релиза >> "%LOG%"
 rem архив для GitHub Releases: dist\SvinoPonos-<версия>-windows-x64.zip и рядом .sha256 —
 rem файл суммы обязательно прикладывать к релизу: без него программа не поставит обновление
