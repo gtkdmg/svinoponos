@@ -61,7 +61,31 @@ impl App {
 
     pub(super) fn markers_tab(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.set_max_width(760.0);
+            // широкое окно: образец справа от настроек, узкое — под ними
+            let wide = ui.available_width() >= 1180.0;
+            if wide {
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(700.0);
+                        self.style_settings(ui);
+                    });
+                    ui.add_space(space::XL);
+                    ui.vertical(|ui| {
+                        ui.set_max_width(470.0);
+                        self.style_preview(ui);
+                    });
+                });
+            } else {
+                ui.set_max_width(760.0);
+                self.style_settings(ui);
+                ui.add_space(space::LG);
+                self.style_preview(ui);
+            }
+        });
+    }
+
+    fn style_settings(&mut self, ui: &mut egui::Ui) {
+        ui.scope(|ui| {
             theme::dialog_title(ui, icon::PALETTE, t!("Вид маркеров", "Marker style"), color::ACTION_TEXT);
             ui.add(egui::Label::new(theme::muted(
                 t!("Как рисовать точки на карте программы и поверх мини-карты игры. Цвет задаётся для группы заданий; \
@@ -91,7 +115,16 @@ impl App {
                 }
             });
             ui.add_space(space::LG);
-            theme::caption_icon(ui, icon::PALETTE, t!("Цвета групп", "Group colors"));
+            ui.horizontal(|ui| {
+                theme::caption_icon(ui, icon::PALETTE, t!("Цвета групп", "Group colors"));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::link_button(ui, icon::ARROW_COUNTER_CLOCKWISE, t!("Сбросить всё", "Reset all"), color::TEXT_MUTED)
+                        .on_hover_text(t!("Вид, размер и цвета — как после установки", "Look, size and colors as installed")).clicked() {
+                        self.style = markerstyle::MarkerStyle::from_config(&serde_json::Value::Null);
+                        self.save_style();
+                    }
+                });
+            });
             for g in GROUPS {
                 theme::card_frame().show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -124,11 +157,29 @@ impl App {
                 });
                 ui.add_space(2.0);
             }
-            ui.add_space(space::SM);
-            if theme::button(ui, Kind::Ghost, t!("Сбросить всё", "Reset all"), None).clicked() {
-                self.style = markerstyle::MarkerStyle::from_config(&serde_json::Value::Null);
-                self.save_style();
-            }
+        });
+    }
+
+    /// Образец: как точка выглядит в каждом состоянии при выбранных виде, размере и цветах.
+    fn style_preview(&self, ui: &mut egui::Ui) {
+        theme::caption_icon(ui, icon::EYE, t!("Как это выглядит", "Preview"));
+        theme::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::Grid::new("style_preview").spacing(vec2(space::MD, space::XS)).min_col_width(58.0).show(ui, |ui| {
+                ui.label("");
+                for st in ["remaining", "postponed", "review", "collected"] {
+                    ui.vertical_centered(|ui| ui.label(theme::muted(crate::profile::status_name(st)).size(font::SMALL)));
+                }
+                ui.end_row();
+                for g in GROUPS {
+                    ui.label(RichText::new(glossary::group_name(g)).size(font::SMALL));
+                    for st in ["remaining", "postponed", "review", "collected"] {
+                        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width().max(58.0), 44.0), egui::Sense::hover());
+                        crate::ui::map::paint_marker(ui.painter(), r.center(), markerstyle::sample_type(g), g, st, &self.style);
+                    }
+                    ui.end_row();
+                }
+            });
         });
     }
 
@@ -190,6 +241,14 @@ impl App {
         }
         ui.separator();
         self.updates_menu(ui);
+        ui.separator();
+        let mut smooth = self.animations_on();
+        if theme::switch(ui, &mut smooth, t!("Плавные анимации", "Smooth animations"))
+            .on_hover_text(t!("Только в этом окне. Пока вы не меняли — как в настройках Windows", "In this window only. Follows the Windows setting until you change it")).changed() {
+            self.cfg.data["interface"]["animations"] = json!(smooth);
+            let _ = self.cfg.save();
+            crate::ui::anim::set_enabled(ui.ctx(), smooth);
+        }
         ui.separator();
         if ui.button(t!("О программе", "About")).clicked() {
             self.dialog = Some(Dialog::About);
@@ -529,9 +588,15 @@ impl App {
                 r.on_hover_text(tf!("В базе точек только {have} из {total}", "The database has only {have} of {total}"));
             }
         };
+        // полоски — только если под них есть место: в узком окне таблица и так во всю ширину
+        let bars = w >= 1120.0;
         let mut city: Vec<[i64; 3]> = vec![[0; 3]; facets.len()];
         theme::card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
+        if ui.ctx().content_rect().height() < 860.0 {
+            // низкое окно: строки плотнее, чтобы заголовок и кнопки не уходили за край
+            ui.spacing_mut().interact_size.y = 20.0;
+        }
         egui::Grid::new("progress").striped(true).spacing(vec2(10.0, 8.0)).min_col_width(52.0).show(ui, |ui| {
             ui.label("");
             for f in &facets {
@@ -553,6 +618,9 @@ impl App {
                     }
                 }
                 cell(ui, [sum[0], sum[1], sum[1]], true);
+                if bars {
+                    total_bar(ui, sum[0], sum[1]);
+                }
                 ui.end_row();
             }
             ui.label(RichText::new(t!("Весь город", "Whole city")).font(theme::semibold(font::BODY)));
@@ -563,6 +631,9 @@ impl App {
                 all[1] += v[1];
             }
             cell(ui, [all[0], all[1], all[1]], true);
+            if bars {
+                total_bar(ui, all[0], all[1]);
+            }
             ui.end_row();
         });
         });
@@ -583,6 +654,15 @@ impl App {
             });
         });
     }
+}
+
+/// Полоска «сколько собрано» в конце строки таблицы прогресса.
+fn total_bar(ui: &mut egui::Ui, done: i64, total: i64) {
+    let frac = if total > 0 { done as f32 / total as f32 } else { 0.0 };
+    ui.scope(|ui| {
+        ui.set_width(130.0);
+        theme::progress_bar(ui, frac, theme::progress_color(frac), 6.0);
+    });
 }
 
 fn open_folder(p: &std::path::Path) {

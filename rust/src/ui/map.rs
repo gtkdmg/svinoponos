@@ -7,6 +7,7 @@ use std::sync::mpsc::{Receiver, channel};
 
 use egui::{Color32, Pos2, Rect, Sense, Shape, Stroke, Vec2, pos2, vec2};
 
+use super::anim;
 use super::theme::{self, color};
 use crate::maplayout::MapLayout;
 use crate::glossary;
@@ -24,6 +25,8 @@ pub struct MapView {
     pub center: Pos2, // ед. карты
     pub zoom: f32,    // пикселей экрана на ед. карты
     fitted: bool,
+    /// плавный перелёт к точке или масштабу; перетаскивание и колесо его прерывают
+    fly: Option<Fly>,
     tex: Option<egui::TextureHandle>,
     loading: Option<Receiver<Option<(egui::ColorImage, MapLayout)>>>,
     /// сетка тайлов подложки: размер карты берётся из неё (карта растёт с обновлениями игры)
@@ -33,6 +36,13 @@ pub struct MapView {
     pub bounds: Option<Rect>,
     /// области поверх карты (плавающие кнопки): там точки не подсвечиваются и не выбираются
     pub reserved: Vec<Rect>,
+}
+
+/// Перелёт карты: откуда, куда и когда начался (None — начнётся со следующего кадра).
+struct Fly {
+    from: (Pos2, f32),
+    to: (Pos2, f32),
+    start: Option<f64>,
 }
 
 pub struct Scene<'a> {
@@ -73,7 +83,7 @@ impl MapView {
         std::thread::spawn(move || {
             let _ = tx.send(load_tiles(tiles));
         });
-        MapView { center: pos2(layout.width() as f32 / 2.0, layout.height() as f32 / 2.0), zoom: 0.2, fitted: false, tex: None, loading: Some(rx),
+        MapView { center: pos2(layout.width() as f32 / 2.0, layout.height() as f32 / 2.0), zoom: 0.2, fitted: false, fly: None, tex: None, loading: Some(rx),
                   layout, hover: None, bounds: None, reserved: Vec::new() }
     }
 
@@ -111,6 +121,7 @@ impl MapView {
 
     /// Карта целиком в область (по меньшей стороне, с полями).
     pub fn fit(&mut self, rect: Rect) {
+        self.fly = None;
         let b = self.bounds.unwrap_or(Rect::from_min_size(Pos2::ZERO, self.size())).expand2(vec2(120.0, 120.0));
         self.center = b.center();
         self.zoom = (rect.width() / b.width()).min(rect.height() / b.height());
@@ -118,12 +129,42 @@ impl MapView {
 
     /// Масштаб кнопками «+ / −» (вокруг центра).
     pub fn zoom_by(&mut self, k: f32) {
-        self.zoom = (self.zoom * k).clamp(0.02, 6.0);
+        let (center, zoom) = self.goal();
+        self.fly_to(center, (zoom * k).clamp(0.02, 6.0));
     }
 
     pub fn focus(&mut self, x: f64, y: f64, min_zoom: f32) {
-        self.center = pos2(x as f32, y as f32);
-        self.zoom = self.zoom.max(min_zoom);
+        let zoom = self.goal().1.max(min_zoom);
+        self.fly_to(pos2(x as f32, y as f32), zoom);
+    }
+
+    /// Где карта окажется после перелёта: частые нажатия «+» складываются, а не теряются.
+    fn goal(&self) -> (Pos2, f32) {
+        self.fly.as_ref().map_or((self.center, self.zoom), |f| f.to)
+    }
+
+    fn fly_to(&mut self, center: Pos2, zoom: f32) {
+        if anim::enabled() {
+            self.fly = Some(Fly { from: (self.center, self.zoom), to: (center, zoom), start: None });
+        } else {
+            (self.center, self.zoom) = (center, zoom);
+        }
+    }
+
+    /// Шаг перелёта; true — ещё летим.
+    fn step(&mut self, now: f64) -> bool {
+        let Some(f) = &mut self.fly else { return false };
+        let t = anim::phase(now, *f.start.get_or_insert(now), anim::SLOW);
+        if t >= 1.0 {
+            (self.center, self.zoom) = f.to;
+            self.fly = None;
+            return false;
+        }
+        let k = anim::ease(t);
+        self.center = f.from.0 + (f.to.0 - f.from.0) * k;
+        // масштаб — в равных долях «во сколько раз», иначе приближение кажется рывком
+        self.zoom = f.from.1 * (f.to.1 / f.from.1).powf(k);
+        true
     }
 
     fn to_screen(&self, rect: Rect, x: f32, y: f32) -> Pos2 {
@@ -142,13 +183,18 @@ impl MapView {
             self.fit(rect);
             self.fitted = true;
         }
+        if self.step(ui.input(|i| i.time)) {
+            ui.ctx().request_repaint();
+        }
         // управление
         if resp.dragged() {
+            self.fly = None;
             self.center -= resp.drag_delta() / self.zoom;
         }
         if resp.hovered() {
             let (scroll, pointer) = ui.input(|i| (i.smooth_scroll_delta.y, i.pointer.hover_pos()));
             if scroll != 0.0 {
+                self.fly = None;
                 if let Some(p) = pointer {
                     let before = self.to_map(rect, p);
                     let min_zoom = (rect.width() / self.size().x).min(rect.height() / self.size().y) * 0.5;
@@ -284,6 +330,23 @@ impl MapView {
     }
 }
 
+/// Точка в заданном состоянии — образец для вкладки «Маркеры» (те же цвета, кольца и приглушение, что на карте).
+pub fn paint_marker(p: &egui::Painter, c: Pos2, type_id: i64, group: &str, state: &str, style: &super::markerstyle::MarkerStyle) {
+    let dim = super::markerstyle::dim_for(state, false);
+    let shrink = if state == "collected" { 0.85 } else { 1.0 };
+    let accent = match state {
+        "postponed" => Some(color::WARN),
+        "review" => Some(color::REVIEW),
+        _ => None,
+    };
+    let base = style.color(group);
+    if style.icons {
+        super::markerstyle::draw_icon_dim(p, c, super::markerstyle::icon_px(style.size, 1.0) * shrink, type_id, base, accent, dim);
+    } else {
+        p.circle(c, 7.0 * style.size * shrink, super::markerstyle::dim(accent.unwrap_or(base), dim), Stroke::new(1.2, Color32::from_rgb(0x07, 0x08, 0x0a)));
+    }
+}
+
 pub fn marker_tooltip(ui: &mut egui::Ui, m: &Marker, state: &str) {
     let group = glossary::group_of(m.type_id);
     ui.horizontal(|ui| {
@@ -296,5 +359,35 @@ pub fn marker_tooltip(ui: &mut egui::Ui, m: &Marker, state: &str) {
     }
     if !m.hint.is_empty() {
         ui.add(egui::Label::new(theme::muted(&m.hint)).wrap());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn view() -> MapView {
+        let (_, rx) = channel();
+        MapView { center: pos2(0.0, 0.0), zoom: 0.5, fitted: true, fly: None, tex: None, loading: Some(rx), layout: crate::maplayout::current(),
+                  hover: None, bounds: None, reserved: Vec::new() }
+    }
+
+    #[test]
+    fn flight_ends_exactly_at_goal_and_zoom_presses_add_up() {
+        let mut m = view();
+        m.focus(1000.0, 400.0, 0.9);
+        assert!(m.step(10.0));
+        assert!(m.step(10.1));
+        assert!(m.center.x > 0.0 && m.center.x < 1000.0);
+        assert!(!m.step(11.0));
+        assert_eq!((m.center, m.zoom), (pos2(1000.0, 400.0), 0.9));
+        // второе нажатие до конца перелёта считается от цели, а не от промежуточного масштаба
+        m.zoom_by(2.0);
+        m.step(12.0);
+        m.zoom_by(2.0);
+        m.step(12.0);
+        m.step(13.0);
+        assert!((m.zoom - 3.6).abs() < 1e-4);
+        assert_eq!(m.center, pos2(1000.0, 400.0));
     }
 }

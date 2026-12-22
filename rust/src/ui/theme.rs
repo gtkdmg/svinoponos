@@ -13,6 +13,8 @@
 
 use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Pos2, Rect, Response, Sense, Stroke, StrokeKind, TextStyle, pos2, vec2};
 
+use super::anim;
+
 /// Значки интерфейса (Phosphor, MIT): `theme::icon::MAP_TRIFOLD` и т. д.
 pub mod icon {
     pub use egui_phosphor::regular::*;
@@ -360,6 +362,16 @@ pub fn dialog_frame() -> egui::Frame {
         .shadow(egui::Shadow { offset: [0, 8], blur: 28, spread: 0, color: Color32::from_black_alpha(140) })
 }
 
+/// Уведомление внизу окна: приподнятая плашка с рамкой в тон сообщения.
+pub fn toast_frame(c: Color32) -> egui::Frame {
+    egui::Frame::new()
+        .fill(color::SURFACE_HOVER)
+        .stroke(Stroke::new(1.0, tint(c, 0.55)))
+        .corner_radius(CornerRadius::same(radius::LG))
+        .inner_margin(Margin::symmetric(space::LG as i8, 9))
+        .shadow(egui::Shadow { offset: [0, 6], blur: 20, spread: 0, color: Color32::from_black_alpha(130) })
+}
+
 /// Мягкое свечение вокруг выбранного элемента (рисуется снаружи рамки, текст не задевает).
 pub fn glow(ui: &egui::Ui, rect: Rect, rad: u8, c: Color32) {
     let p = ui.painter();
@@ -491,13 +503,13 @@ pub fn button_icon(ui: &mut egui::Ui, kind: Kind, ic: &str, text: &str, width: O
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
     let enabled = ui.is_enabled();
     let hovered = resp.hovered() && enabled;
-    let fill = match kind {
-        Kind::Primary if !enabled => color::TRACK,
-        Kind::Primary if hovered => color::ACTION_HOVER,
-        Kind::Ghost if hovered => color::CONTROL,
-        _ if hovered => color::SURFACE_HOVER,
-        _ => fill,
+    let hot = match kind {
+        Kind::Primary => color::ACTION_HOVER,
+        Kind::Ghost => color::CONTROL,
+        _ => color::SURFACE_HOVER,
     };
+    let fill = if kind == Kind::Primary && !enabled { color::TRACK } else { fill.lerp_to_gamma(hot, anim::hover(ui.ctx(), &resp, hovered)) };
+    let rect = anim::pressed(ui.ctx(), &resp, rect);
     let ink = if !enabled { color::TEXT_DISABLED } else if kind == Kind::Ghost && hovered { color::TEXT } else { ink };
     let p = ui.painter();
     p.rect(rect, CornerRadius::same(radius::MD), fill, stroke, StrokeKind::Inside);
@@ -518,10 +530,25 @@ pub fn button_icon(ui: &mut egui::Ui, kind: Kind, ic: &str, text: &str, width: O
     if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp }
 }
 
+/// Мелкая кнопка-ссылка в строке заголовка или уведомления: значок и текст без подложки.
+pub fn link_button(ui: &mut egui::Ui, ic: &str, text: &str, ink: Color32) -> Response {
+    let fnt = semibold(font::SMALL);
+    let iw = if ic.is_empty() { 0.0 } else { text_w(ui, ic, regular(font::BODY)) + 5.0 };
+    let (rect, resp) = ui.allocate_exact_size(vec2(iw + text_w(ui, text, fnt.clone()) + 2.0 * space::SM, 24.0), Sense::click());
+    let enabled = ui.is_enabled();
+    let hot = anim::hover(ui.ctx(), &resp, resp.hovered() && enabled);
+    let p = ui.painter();
+    p.rect_filled(anim::pressed(ui.ctx(), &resp, rect), CornerRadius::same(radius::XS), color::SURFACE_HOVER.gamma_multiply(hot));
+    let ink = if enabled { ink } else { color::TEXT_DISABLED };
+    p.text(pos2(rect.left() + space::SM, rect.center().y), egui::Align2::LEFT_CENTER, ic, regular(font::BODY), ink);
+    p.text(pos2(rect.left() + space::SM + iw, rect.center().y), egui::Align2::LEFT_CENTER, text, fnt, ink);
+    if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp }
+}
+
 /// Квадратная кнопка-значок (наложения, прогресс, меню). `on` — состояние переключателя, если это он.
 pub fn icon_button(ui: &mut egui::Ui, ic: &str, on: Option<bool>) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(size::ICON_BTN, size::ICON_BTN), Sense::click());
-    paint_icon_button(ui, rect, resp.hovered(), ic, on);
+    paint_icon_button(ui, anim::pressed(ui.ctx(), &resp, rect), resp.hovered(), ic, on);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -548,7 +575,7 @@ pub fn float_button(ui: &mut egui::Ui, center: Pos2, ic: &str, enabled: bool, on
     let p = ui.painter();
     let fill = if on { tint(color::ACTION, 0.22) } else if resp.hovered() && enabled { color::SURFACE_HOVER } else { color::HEADER.gamma_multiply(0.94) };
     let border = if on { tint(color::ACTION, 0.7) } else { color::BORDER_STRONG };
-    p.circle(rect.center(), size::FLOAT_BTN / 2.0, fill, Stroke::new(1.0, border));
+    p.circle(rect.center(), anim::pressed(ui.ctx(), &resp, rect).height() / 2.0, fill, Stroke::new(1.0, border));
     p.text(rect.center(), egui::Align2::CENTER_CENTER, ic, regular(font::ICON + 1.0), if enabled { color::TEXT } else { color::TEXT_DISABLED });
     if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp }
 }
@@ -562,6 +589,7 @@ pub fn start_button(ui: &mut egui::Ui, ic: &str, text: &str, running: bool, comp
     let w = (tw + iw + 2.0 * space::LG).max(if compact { size::ICON_BTN + 6.0 } else { 104.0 });
     let (rect, resp) = ui.allocate_exact_size(vec2(w, size::CONTROL_H + 2.0), Sense::click());
     let hovered = resp.hovered();
+    let rect = anim::pressed(ui.ctx(), &resp, rect);
     let p = ui.painter();
     if running {
         p.rect(rect, CornerRadius::same(radius::MD), if hovered { tint(color::ACTION, 0.25) } else { tint(color::ACTION, 0.14) },
@@ -584,7 +612,9 @@ pub fn primary_with_key(ui: &mut egui::Ui, ic: &str, text: &str, key: &str) -> R
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(vec2(w, size::PRIMARY_H), Sense::click());
     let enabled = ui.is_enabled();
-    let fill = if !enabled { color::TRACK } else if resp.hovered() { color::ACTION_HOVER } else { color::ACTION };
+    let hot = anim::hover(ui.ctx(), &resp, resp.hovered() && enabled);
+    let fill = if enabled { color::ACTION.lerp_to_gamma(color::ACTION_HOVER, hot) } else { color::TRACK };
+    let rect = anim::pressed(ui.ctx(), &resp, rect);
     let ink = if enabled { color::ACTION_INK } else { color::TEXT_DISABLED };
     if enabled {
         glow(ui, rect, radius::MD, color::ACTION);
@@ -669,15 +699,17 @@ pub fn version_badge(ui: &mut egui::Ui, v: &str) -> Response {
 pub fn tab(ui: &mut egui::Ui, text: &str, selected: bool) -> Response {
     let fnt = semibold(font::BODY);
     let (rect, resp) = ui.allocate_exact_size(vec2(text_w(ui, text, fnt) + 2.0 * space::LG, size::CONTROL_H - 4.0), Sense::click());
+    if selected {
+        ui.painter().rect_filled(rect, CornerRadius::same(radius::SM), color::ACTION);
+    }
     paint_tab(ui, rect, resp.hovered(), "", text, selected, false);
     resp
 }
 
+/// Подпись вкладки; подложку выбранной рисует вызывающий (в панели вкладок она переезжает).
 fn paint_tab(ui: &egui::Ui, rect: Rect, hovered: bool, ic: &str, text: &str, selected: bool, icon_only: bool) {
     let p = ui.painter();
-    if selected {
-        p.rect_filled(rect, CornerRadius::same(radius::SM), color::ACTION);
-    } else if hovered {
+    if hovered && !selected {
         p.rect_filled(rect, CornerRadius::same(radius::SM), color::SURFACE_HOVER);
     }
     let ink = if selected { color::ACTION_INK } else if hovered { color::TEXT } else { color::TEXT_MUTED };
@@ -714,6 +746,15 @@ pub fn tab_bar(ui: &mut egui::Ui, items: &[(&str, &str)], selected: Option<usize
     ui.painter().rect(rect, CornerRadius::same(radius::LG), color::SURFACE, Stroke::new(1.0, color::BORDER_STRONG), StrokeKind::Inside);
     let mut x = rect.left() + 4.0;
     let mut out = None;
+    if let Some(sel) = selected {
+        // подложка выбранной вкладки едет к новой: положение и ширина — между соседними вкладками
+        let widths: Vec<f32> = items.iter().map(|(ic, text)| tab_item_w(ui, ic, text, icon_only)).collect();
+        let pos = anim::value(ui.ctx(), ui.scope_id().with("tab-sel"), sel as f32, anim::FAST).clamp(0.0, items.len() as f32 - 1.0);
+        let left = |i: usize| x + widths[..i].iter().sum::<f32>() + 2.0 * i as f32;
+        let (a, b, k) = (pos.floor() as usize, pos.ceil() as usize, pos.fract());
+        let r = Rect::from_min_size(pos2(egui::lerp(left(a)..=left(b), k), rect.top() + 4.0), vec2(egui::lerp(widths[a]..=widths[b], k), rect.height() - 8.0));
+        ui.painter().rect_filled(r, CornerRadius::same(radius::SM), color::ACTION);
+    }
     for (i, (ic, text)) in items.iter().enumerate() {
         let iw = tab_item_w(ui, ic, text, icon_only);
         let r = Rect::from_min_size(pos2(x, rect.top() + 4.0), vec2(iw, rect.height() - 8.0));
@@ -763,14 +804,19 @@ pub fn segmented(ui: &mut egui::Ui, items: &[(&str, Option<String>)], selected: 
     let n = items.len().max(1) as f32;
     let seg = (rect.width() - 6.0) / n;
     let mut out = None;
+    let seg_rect = |i: f32| Rect::from_min_size(pos2(rect.left() + 3.0 + seg * i, rect.top() + 3.0), vec2(seg, h - 6.0));
+    if selected < items.len() {
+        // подложка переезжает к выбранному сегменту
+        let pos = anim::value(ui.ctx(), ui.scope_id().with(("seg-sel", items[0].0)), selected as f32, anim::FAST);
+        let hot = enabled && ui.rect_contains_pointer(seg_rect(selected as f32));
+        let fill = if !enabled { color::TRACK } else if hot { color::SELECT_HOVER } else { color::SELECT };
+        p.rect_filled(seg_rect(pos), CornerRadius::same(radius::SM), fill);
+    }
     for (i, (label, sub)) in items.iter().enumerate() {
-        let r = Rect::from_min_size(pos2(rect.left() + 3.0 + seg * i as f32, rect.top() + 3.0), vec2(seg, h - 6.0));
+        let r = seg_rect(i as f32);
         let resp = ui.interact(r, ui.scope_id().with(("seg", i, *label)), if enabled { Sense::click() } else { Sense::hover() });
         let sel = i == selected;
-        if sel {
-            let fill = if !enabled { color::TRACK } else if resp.hovered() { color::SELECT_HOVER } else { color::SELECT };
-            p.rect_filled(r, CornerRadius::same(radius::SM), fill);
-        } else if resp.hovered() && enabled {
+        if !sel && resp.hovered() && enabled {
             p.rect_filled(r, CornerRadius::same(radius::SM), color::SURFACE_HOVER);
         }
         let ink = if !enabled { color::TEXT_DISABLED } else if sel { color::ACTION_INK } else { color::TEXT_MUTED };
@@ -807,6 +853,7 @@ pub fn progress_bar(ui: &mut egui::Ui, frac: f32, fill: Color32, h: f32) {
 
 /// Карточка маршрута: название, «x of y left · z%», бейдж процента и полоска; выбранная — розовая рамка со свечением.
 pub fn route_card(ui: &mut egui::Ui, title: &str, sub: &str, frac: f32, selected: bool) -> Response {
+    let frac = anim::value(ui.ctx(), ui.scope_id().with(("route", title)), frac, anim::SLOW);
     let pct = format!("{:.0}%", frac * 100.0);
     let accent = if selected { color::ACTION } else { progress_color(frac) };
     let frame = egui::Frame::new()
@@ -854,15 +901,17 @@ pub fn counter_tiles(ui: &mut egui::Ui, items: &[(&str, usize, Color32)], select
         let resp = ui.interact(r, ui.scope_id().with(("tile", i)), Sense::click());
         let sel = i == selected;
         let hov = resp.hovered();
+        let (changed, _) = anim::since_change(ui.ctx(), ui.scope_id().with(("tile-flash", i)), *count, anim::SLOW * 2.0);
+        let r = anim::pressed(ui.ctx(), &resp, r);
         let p = ui.painter();
-        let fill = tint(*c, if sel { 0.26 } else if hov { 0.18 } else { 0.10 });
+        let fill = tint(*c, if sel { 0.26 } else { 0.10 + 0.08 * anim::hover(ui.ctx(), &resp, hov) } + 0.14 * anim::bump(changed));
         let border = if sel { *c } else { tint(*c, 0.40) };
         p.rect(r, CornerRadius::same(radius::MD), fill, Stroke::new(if sel { 1.5 } else { 1.0 }, border), StrokeKind::Inside);
         let fnt = shrink_font(ui, label, regular(font::SMALL - 0.5), r.width() - 8.0, 10.0);
         let lbl = fit_text(ui, label, fnt.clone(), r.width() - 6.0);
         let p = ui.painter();
         p.text(pos2(r.center().x, r.top() + h * 0.3), egui::Align2::CENTER_CENTER, lbl, fnt, if sel { color::TEXT } else { *c });
-        p.text(pos2(r.center().x, r.bottom() - h * 0.3), egui::Align2::CENTER_CENTER, count.to_string(), semibold(font::TITLE), if sel { color::TEXT } else { *c });
+        anim::rolling_number(ui, ("tile-n", i), pos2(r.center().x, r.bottom() - h * 0.3), *count, semibold(font::TITLE), if sel { color::TEXT } else { *c });
         if hov {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }

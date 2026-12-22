@@ -1,4 +1,5 @@
 //! Интерфейс на egui: тема (дизайн-токены), карта, главное окно.
+pub mod anim;
 pub mod app;
 pub mod logo;
 pub mod map;

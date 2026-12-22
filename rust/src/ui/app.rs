@@ -9,6 +9,7 @@ use std::time::Instant;
 use egui::{Align, Color32, Layout, RichText, vec2};
 use serde_json::{Value, json};
 
+use super::anim;
 use super::map::{MapView, Scene};
 use super::overlay::{ArrowInfo, MinimapScene, Overlays};
 use super::theme::{self, Kind, color, font, icon, size, space};
@@ -81,6 +82,19 @@ impl QueueView {
             QueueView::Collected => "collected",
         }
     }
+}
+
+/// Сколько секунд видно уведомление; с кнопкой «Отменить» — дольше, чтобы успеть нажать.
+const TOAST_SECS: f32 = 4.0;
+const TOAST_UNDO_SECS: f32 = 6.0;
+
+/// Уведомление внизу окна: последнее сообщение, у отметки — с кнопкой «Отменить».
+struct Toast {
+    text: String,
+    icon: &'static str,
+    color: Color32,
+    undo: bool,
+    at: Instant,
 }
 
 struct RouteCard {
@@ -162,7 +176,9 @@ pub struct App {
     hk_msg: (String, bool),
     game_win: Option<GameWindow>,
     pose_log: Instant,
-    status: (String, Instant),
+    toast: Option<Toast>,
+    /// в карточке цели раскрыт список следующих остановок
+    next_open: bool,
     frames: u32,
     opts: Options,
     shot_sent: bool,
@@ -242,12 +258,15 @@ impl App {
             hk_msg: (String::new(), true),
             game_win: None,
             pose_log: Instant::now(),
-            status: (String::new(), Instant::now()),
+            toast: None,
+            next_open: false,
             frames: 0,
             opts,
             shot_sent: false,
             upd: Default::default(),
         };
+        // на снимке — конечный вид, без середины движения
+        anim::set_enabled(&cc.egui_ctx, app.animations_on() && app.opts.screenshot.is_none());
         app.style = MarkerStyle::from_config(&app.cfg.data["marker_style"]);
         // данные переехали из %LOCALAPPDATA% в data рядом с программой — сообщаем, как и о распаковке
         if let Some(m) = paths::migration() {
@@ -296,6 +315,11 @@ impl App {
             }
             Some("mapwiz-check") => {
                 app.mapwiz = Some(map_wizard::MapWiz::Checked(crate::mapupdate::check(&paths::map_tiles_dir())));
+                Tab::Map
+            }
+            Some("toast") => {
+                app.toast_mark(app.markers.first().map_or(1, |m| m.id), "collected");
+                app.next_open = true;
                 Tab::Map
             }
             Some("about") => {
@@ -464,6 +488,13 @@ impl App {
         self.retarget();
     }
 
+    /// Остановки после текущей цели, в порядке обхода.
+    fn next_stops(&self, n: usize) -> Vec<Marker> {
+        let id = self.target.as_ref().map(|m| m.id);
+        let active = self.active();
+        self.router.queue(&active, self.pose.as_ref(), &self.postponed(), n + 1).into_iter().filter(|m| Some(m.id) != id).take(n).cloned().collect()
+    }
+
     fn active(&self) -> Vec<Marker> {
         self.pool.iter().filter(|m| matches!(self.state.get(&m.id).map(String::as_str), Some("remaining" | "postponed"))).cloned().collect()
     }
@@ -525,7 +556,7 @@ impl App {
         match self.profile.set_status(id, status, true) {
             Ok(true) => {
                 crate::perf::log(&format!("mark #{id} {status}"));
-                self.say(format!("#{id}: {}", profile::status_name(status)));
+                self.toast_mark(id, status);
                 self.router.unlock();
                 self.dirty = true;
             }
@@ -553,7 +584,6 @@ impl App {
             self.router.lock(Some(m.clone()));
             self.target = Some(m);
         }
-        self.say(tf!("#{} снова не взята", "#{} is not collected again", id));
     }
 
     fn undo(&mut self) {
@@ -564,7 +594,74 @@ impl App {
     }
 
     fn say(&mut self, text: String) {
-        self.status = (text, Instant::now());
+        self.toast = Some(Toast { text, icon: icon::INFO, color: color::PLAYER, undo: false, at: Instant::now() });
+    }
+
+    /// Уведомление об отметке: значок и цвет состояния, рядом «Отменить».
+    fn toast_mark(&mut self, id: i64, status: &str) {
+        let name = self.markers.iter().find(|m| m.id == id).map(|m| glossary::type_name(&m.type_en, &m.type_ru)).unwrap_or_default();
+        self.toast = Some(Toast {
+            text: format!("#{id} {name}: {}", profile::status_name(status)),
+            icon: match status {
+                "collected" => icon::CHECK_CIRCLE,
+                "postponed" => icon::TIMER,
+                "review" => icon::QUESTION,
+                _ => icon::ARROW_COUNTER_CLOCKWISE,
+            },
+            color: if status == "remaining" { color::INFO } else { theme::status_color(status) },
+            undo: true,
+            at: Instant::now(),
+        });
+    }
+
+    /// Плавные анимации: своя настройка, а пока её нет — как в Windows («Эффекты анимации»).
+    fn animations_on(&self) -> bool {
+        self.cfg.data["interface"]["animations"].as_bool().unwrap_or_else(winapi::animations_enabled)
+    }
+
+    /// Уведомление внизу окна, на любой вкладке. Пока на нём курсор, оно не исчезает.
+    fn show_toast(&mut self, ctx: &egui::Context) {
+        let Some(toast) = &mut self.toast else { return };
+        let life = if toast.undo { TOAST_UNDO_SECS } else { TOAST_SECS };
+        let age = toast.at.elapsed().as_secs_f32();
+        if age >= life && self.opts.screenshot.is_none() {
+            self.toast = None;
+            return;
+        }
+        let k = if anim::enabled() { anim::ease(age / anim::SLOW).min(((life - age) / anim::FAST).clamp(0.0, 1.0)) } else { 1.0 };
+        let mut undo = false;
+        let max = (ctx.content_rect().width() * 0.5).max(420.0);
+        let area = egui::Area::new(egui::Id::unique("toast")).order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_BOTTOM, vec2(0.0, -34.0 + 18.0 * (1.0 - k)))
+            .show(ctx, |ui| {
+                ui.multiply_opacity(k);
+                theme::toast_frame(toast.color).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = space::SM;
+                        ui.label(RichText::new(toast.icon).font(theme::regular(font::ICON + 2.0)).color(toast.color));
+                        let f = theme::semibold(font::BODY);
+                        let text = theme::fit_text(ui, &toast.text, f.clone(), max);
+                        let r = ui.label(RichText::new(&text).font(f).color(color::TEXT));
+                        if text != toast.text {
+                            r.on_hover_text(&toast.text);
+                        }
+                        if toast.undo {
+                            undo = theme::link_button(ui, icon::ARROW_U_UP_LEFT, t!("Отменить", "Undo"), color::ACTION_TEXT).on_hover_text("Ctrl+Z").clicked();
+                        }
+                    });
+                });
+            });
+        if ctx.pointer_hover_pos().is_some_and(|p| area.response.rect.contains(p)) {
+            toast.at = toast.at.max(Instant::now() - std::time::Duration::from_secs_f32(anim::SLOW));
+        }
+        if k < 1.0 {
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f32((life - age - anim::FAST).clamp(0.01, life)));
+        }
+        if undo {
+            self.undo();
+        }
     }
 
     fn switch_profile(&mut self, uid: &str) {
@@ -1149,19 +1246,6 @@ impl App {
     }
 
     fn right_panel(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::bottom("undo").show_separator_line(false).resizable(false).frame(egui::Frame::NONE).show(ui, |ui| {
-            ui.add_space(space::XS);
-            theme::divider(ui);
-            ui.add_space(2.0);
-            ui.vertical_centered(|ui| {
-                let r = ui.add_enabled_ui(self.profile.can_undo(), |ui| {
-                    theme::button_icon(ui, Kind::Ghost, icon::ARROW_U_UP_LEFT, t!("Отменить (Ctrl+Z)", "Undo (Ctrl+Z)"), None)
-                }).inner;
-                if r.on_hover_text(t!("Отменить последнюю отметку", "Undo the last mark")).clicked() {
-                    self.undo();
-                }
-            });
-        });
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.right_content(ui));
     }
 
@@ -1173,8 +1257,14 @@ impl App {
         }
         theme::caption_icon(ui, icon::CROSSHAIR, t!("Текущая цель", "Current target"));
         let target = self.target.clone();
+        // новая цель проявляется, её значок слегка подпрыгивает
+        let (fresh, _) = anim::since_change(ui.ctx(), egui::Id::unique("target-card"), target.as_ref().map(|m| m.id), anim::SLOW);
+        let next: Vec<Marker> = if target.is_some() && !tight && self.next_open { self.next_stops(4) } else { vec![] };
+        let mut go = None;
+        let mut toggle_next = false;
         let inner = theme::target_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
+            ui.multiply_opacity(0.25 + 0.75 * anim::ease(fresh));
             ui.spacing_mut().item_spacing.y = 6.0;
             match &target {
                 Some(m) => {
@@ -1187,7 +1277,7 @@ impl App {
                     let badge_right = ui.available_width() - 40.0 - bw - space::SM >= 150.0;
                     ui.horizontal_top(|ui| {
                         let (r, _) = ui.allocate_exact_size(vec2(32.0, 32.0), egui::Sense::hover());
-                        super::markerstyle::draw_icon(ui.painter(), r.center(), 30.0, m.type_id, self.style.color(&group), None);
+                        super::markerstyle::draw_icon(ui.painter(), r.center(), 30.0 + 5.0 * anim::bump(fresh), m.type_id, self.style.color(&group), None);
                         let tw = ui.available_width() - if badge_right { bw + space::SM } else { 0.0 };
                         ui.allocate_ui_with_layout(vec2(tw, 0.0), Layout::top_down(Align::Min), |ui| {
                             ui.set_max_width(tw);
@@ -1229,6 +1319,15 @@ impl App {
                     if !m.hint.is_empty() && !tight {
                         ui.add(egui::Label::new(theme::muted(format!("“{}”", m.hint)).size(font::SMALL).italics()).wrap());
                     }
+                    if !tight {
+                        let ic = if self.next_open { icon::CARET_UP } else { icon::CARET_DOWN };
+                        toggle_next = theme::link_button(ui, ic, t!("Дальше по маршруту", "Next stops"), color::TEXT_MUTED).clicked();
+                        for (i, m) in next.iter().enumerate() {
+                            if next_stop_row(ui, i + 2, m, self.pose.as_ref()).clicked() {
+                                go = Some(m.clone());
+                            }
+                        }
+                    }
                 }
                 None => {
                     let (ic, text) = if self.pool.is_empty() {
@@ -1241,6 +1340,14 @@ impl App {
             }
         });
         theme::glow(ui, inner.response.rect, theme::radius::LG, color::TARGET.gamma_multiply(0.5));
+        if toggle_next {
+            self.next_open = !self.next_open;
+        }
+        if let Some(m) = go {
+            self.map.focus(m.x, m.y, 0.6);
+            self.router.lock(Some(m.clone()));
+            self.target = Some(m);
+        }
         if tight {
             if let Some(m) = target.as_ref().filter(|m| !m.hint.is_empty()) {
                 inner.response.on_hover_text(format!("“{}”", m.hint));
@@ -1294,8 +1401,19 @@ impl App {
             ui.add_space(space::XS);
         }
 
-        theme::caption_icon(ui, icon::LIST_NUMBERS, t!("Очередь маршрута", "Route queue"));
-        let tones = [color::INFO, color::WARN, color::OK, color::ACTION_TEXT];
+        ui.horizontal(|ui| {
+            theme::caption_icon(ui, icon::LIST_NUMBERS, t!("Очередь маршрута", "Route queue"));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let r = ui.add_enabled_ui(self.profile.can_undo(), |ui| {
+                    theme::link_button(ui, icon::ARROW_U_UP_LEFT, t!("Отменить", "Undo"), color::TEXT_MUTED)
+                }).inner;
+                if r.on_hover_text(t!("Отменить последнюю отметку (Ctrl+Z)", "Undo the last mark (Ctrl+Z)")).clicked() {
+                    self.undo();
+                }
+            });
+        });
+        // те же цвета состояний, что у точек на карте
+        let tones = [color::INFO, theme::status_color("postponed"), theme::status_color("review"), theme::status_color("collected")];
         let counts: Vec<(&str, usize, Color32)> = QueueView::ALL.iter().zip(tones).map(|(v, c)| {
             let n = self.pool.iter().filter(|m| self.state.get(&m.id).map(String::as_str) == Some(v.state())).count();
             (v.title(), n, c)
@@ -1446,17 +1564,8 @@ impl App {
                 ui.close();
             }
         });
-        // строка состояния: что делает чтение экрана и последнее сообщение
-        let mut note = String::new();
-        if !self.live.note.is_empty() && matches!(self.engine, Engine::On(_)) {
-            note = self.live.note.clone();
-        }
-        if self.status.1.elapsed().as_secs_f64() < 6.0 && !self.status.0.is_empty() {
-            if !note.is_empty() {
-                note.push_str("  ·  ");
-            }
-            note.push_str(&self.status.0);
-        }
+        // строка состояния: что делает чтение экрана (сообщения — в уведомлении, show_toast)
+        let note = if matches!(self.engine, Engine::On(_)) { self.live.note.clone() } else { String::new() };
         if !note.is_empty() {
             let f = theme::regular(font::SMALL);
             let note = theme::fit_text(ui, &note, f.clone(), rect.width() - 60.0);
@@ -1572,6 +1681,7 @@ impl eframe::App for App {
             }
         }
 
+        self.show_toast(&ctx);
         self.show_overlays(&ctx);
         self.dialogs(&ctx);
         self.wizard_window(&ctx);
@@ -1601,6 +1711,25 @@ impl eframe::App for App {
         // прозрачный фон нужен окнам-наложениям; главное окно целиком закрашено панелями
         [0.0, 0.0, 0.0, 0.0]
     }
+}
+
+/// Строка следующей остановки в карточке цели: номер, название и расстояние.
+fn next_stop_row(ui: &mut egui::Ui, n: usize, m: &Marker, pose: Option<&PlayerPose>) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), egui::Sense::click());
+    let p = ui.painter();
+    if resp.hovered() {
+        p.rect_filled(rect, theme::radius::XS, theme::tint(color::TARGET, 0.18));
+    }
+    let y = rect.center().y;
+    p.circle_stroke(egui::pos2(rect.left() + 12.0, y), 8.5, egui::Stroke::new(1.0, theme::tint(color::TARGET, 0.6)));
+    p.text(egui::pos2(rect.left() + 12.0, y), egui::Align2::CENTER_CENTER, n.to_string(), theme::semibold(font::SMALL - 1.0), color::TARGET);
+    let f = theme::regular(font::SMALL);
+    let dist = pose.map(|q| format!("{:.0}", m.dist2d(q.x, q.y))).unwrap_or_default();
+    let dw = theme::text_width(ui, &dist, f.clone()) + space::SM;
+    let name = theme::fit_text(ui, &format!("#{} {}", m.id, glossary::type_name(&m.type_en, &m.type_ru)), f.clone(), rect.width() - 28.0 - dw - space::SM);
+    p.text(egui::pos2(rect.left() + 28.0, y), egui::Align2::LEFT_CENTER, name, f.clone(), color::TEXT);
+    p.text(egui::pos2(rect.right() - space::SM, y), egui::Align2::RIGHT_CENTER, dist, f, color::TEXT_MUTED);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn profile_title(uid: &str) -> String {

@@ -107,7 +107,8 @@ impl App {
             return (t!("Только в Windows", "Windows only"), color::TEXT_MUTED);
         }
         match &self.hk {
-            None => (t!("· включится, когда игра в фокусе", "· becomes active when the game is in focus"), color::TEXT_MUTED),
+            // «включится, когда игра в фокусе» сказано один раз над списком
+            None => ("", color::TEXT_MUTED),
             Some(h) if h.failed.iter().any(|f| f == value) => (t!("✗ сочетание не распознано — выберите другое", "✗ combination not recognised: pick another"), color::BAD),
             Some(h) if h.polled.contains(&hotkeys::hk_id(key)) && !hotkeys::has_mouse(value) => {
                 (t!("✓ работает · эту клавишу видит и другая программа", "✓ works · another program also sees this key"), color::WARN)
@@ -128,6 +129,11 @@ impl App {
                  or a side or middle mouse button. It is saved and works at once. Keyboard hotkeys work over the game and \
                  the game no longer receives them, so pick a free one. Mouse clicks still reach the game.",
             ))).wrap());
+            if cfg!(windows) && self.hk.is_none() {
+                ui.add_space(space::XS);
+                theme::info_line(ui, icon::INFO, theme::muted(t!("Сейчас клавиши свободны: они включатся, когда игра окажется в фокусе",
+                                                                "The hotkeys are free now: they turn on when the game is in focus")), color::PLAYER);
+            }
             ui.add_space(space::MD);
             let eff = hotkeys::effective(&self.cfg.data["hotkeys"]);
             for c in COMMANDS {
@@ -136,7 +142,7 @@ impl App {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
-                            ui.set_width(220.0);
+                            ui.set_width(310.0);
                             ui.label(RichText::new(c.name()).font(theme::semibold(font::TITLE)));
                             ui.label(theme::muted(c.about()).size(font::SMALL));
                         });
@@ -149,7 +155,7 @@ impl App {
                         ui.add_space(space::MD);
                         let (st, col) = self.hk_state(c.key, &value);
                         ui.vertical(|ui| {
-                            ui.set_width(300.0);
+                            ui.set_width(240.0);
                             ui.label(RichText::new(st).size(font::SMALL).color(col));
                             if hotkeys::is_bare(&value) && !hotkeys::has_mouse(&value) {
                                 ui.label(RichText::new(t!("Игра не получит эту клавишу, пока сочетание активно", "The game will not get this key while the hotkey is active")).size(font::SMALL).color(color::WARN));
@@ -162,7 +168,6 @@ impl App {
                         });
                     });
                 });
-                ui.add_space(space::XS);
             }
             ui.add_space(space::SM);
             let mut only = self.cfg.data["hotkeys"]["only_in_game"].as_bool().unwrap_or(true);

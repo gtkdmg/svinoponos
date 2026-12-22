@@ -203,6 +203,14 @@ mod imp {
         }
     }
 
+    /// «Эффекты анимации» в параметрах Windows; не удалось узнать — считаем включёнными.
+    pub fn animations_enabled() -> bool {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW};
+        let mut on: i32 = 1;
+        let ok = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&mut on as *mut i32).cast(), 0) };
+        ok == 0 || on != 0
+    }
+
     pub fn key_down(vk: u32) -> bool {
         unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
     }
@@ -351,6 +359,9 @@ mod imp {
         false
     }
     pub fn show_no_activate(_h: isize, _show: bool) {}
+    pub fn animations_enabled() -> bool {
+        true
+    }
     pub fn key_down(_vk: u32) -> bool {
         false
     }
@@ -380,7 +391,7 @@ mod imp {
     pub fn post_quit(_tid: u32) {}
 }
 
-pub use imp::{Grabber, exclude_from_capture, foreground_game_window, keep_topmost, key_down, make_overlay, show_no_activate, own_window_by_title, lower_process_priority,
+pub use imp::{Grabber, animations_enabled, exclude_from_capture, foreground_game_window, keep_topmost, key_down, make_overlay, show_no_activate, own_window_by_title, lower_process_priority,
               lower_thread_priority, set_dpi_awareness, acquire_single_instance};
 
 impl Grabber {
