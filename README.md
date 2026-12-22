@@ -27,7 +27,7 @@ SvinoPonos просто смотрит на экран, как это делае
 
 ## Как поставить
 
-1. Скачайте `SvinoPonos-2.1.6-windows-x64.zip` в разделе **Releases**.
+1. Скачайте `SvinoPonos-2.1.7-windows-x64.zip` в разделе **Releases**.
 2. Распакуйте архив целиком в любую папку. Важно, чтобы рядом с `svinoponos.exe` остались `onnxruntime.dll` и
    папка `models` — без них не заработают распознавание UID и автоотметка.
 3. Запустите `svinoponos.exe`.

@@ -28,7 +28,7 @@ read the game's rules yourself.
 
 ## Installation
 
-1. Download `SvinoPonos-2.1.6-windows-x64.zip` from **Releases**.
+1. Download `SvinoPonos-2.1.7-windows-x64.zip` from **Releases**.
 2. Extract the whole archive into any folder. Keep `onnxruntime.dll` and the `models` folder next to
    `svinoponos.exe` — UID reading and auto-marking need them.
 3. Run `svinoponos.exe`.
