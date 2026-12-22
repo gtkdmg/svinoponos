@@ -67,7 +67,9 @@ pub enum Event {
     Focus(Option<GameWindow>),
     Uid(String),
     UidUnreadable,
-    Pose(PlayerPose, f32),
+    /// позиция, совпадение и время снятия кадра (по нему автоотметка сопоставляет позиции с
+    /// уведомлениями: окно программы в фоне может обрабатывать события с опозданием)
+    Pose(PlayerPose, f32, Instant),
     Heading(f64),
     MinimapVisible(bool),
     /// строки-награды, когда заметили новую строку, когда закончили OCR
@@ -271,6 +273,7 @@ fn position_loop(sh: Arc<Shared>, tx: Sender<Event>, cfg: Value, mut loc: Locato
             std::thread::sleep(Duration::from_millis(100));
             continue;
         };
+        let captured = tg;
         STATS.add("мини-карта·захват", ms(tg));
         let gray = Gray::from_frame(&shot);
         let (cxs, cys) = (gx * s, gy * s);
@@ -339,7 +342,7 @@ fn position_loop(sh: Arc<Shared>, tx: Sender<Event>, cfg: Value, mut loc: Locato
                 last_sig = Some(sig);
                 if let Some(p) = res.pose {
                     heading = p.heading;
-                    let _ = tx.send(Event::Pose(p, res.score));
+                    let _ = tx.send(Event::Pose(p, res.score, captured));
                     let _ = tx.send(Event::State("tracking", res.status));
                     fixed = true;
                 } else {
@@ -361,6 +364,7 @@ fn position_loop(sh: Arc<Shared>, tx: Sender<Event>, cfg: Value, mut loc: Locato
             map_tries += 1;
             if let Some(screen) = grabber.grab_rect(w.x as i32, w.y as i32, w.w as i32, w.h as i32) {
                 let tm = Instant::now();
+                let shot_at = tm;
                 let fix = fullmap::locate(&loc.reference, &screen).filter(|f| f.accepted());
                 STATS.add("карта·привязка", ms(tm));
                 if let Some(f) = fix {
@@ -370,7 +374,7 @@ fn position_loop(sh: Arc<Shared>, tx: Sender<Event>, cfg: Value, mut loc: Locato
                         pose.source = "fullmap".into();
                         pose.confidence = 0.8;
                         map_done = true;
-                        let _ = tx.send(Event::Pose(pose, f.score));
+                        let _ = tx.send(Event::Pose(pose, f.score, shot_at));
                         let _ = tx.send(Event::State("tracking", crate::tf!("Позиция взята с экрана карты · совпадение {:.2}", "Position taken from the map screen · match {:.2}", f.score)));
                     }
                     map_prev = Some((f.x, f.y));
@@ -455,7 +459,9 @@ fn reward_loop(sh: Arc<Shared>, tx: Sender<Event>, cfg: Value) {
         })
         .unwrap();
 
-    let mut grabber = Grabber::new();
+    // свой захватчик на каждую область: области разного размера (560×850 и 1070×162), и общий
+    // захватчик 10 раз в секунду заново создавал картинку и буфер ~1,9 МБ под каждую
+    let mut grabbers: Vec<Grabber> = regions.iter().map(|_| Grabber::new()).collect();
     let mut gate = ChangeGate::default();
     let mut noisy: std::collections::HashMap<(usize, usize), (u32, Instant)> = std::collections::HashMap::new();
     let mut busy = false;
@@ -541,7 +547,7 @@ fn reward_loop(sh: Arc<Shared>, tx: Sender<Event>, cfg: Value) {
         };
         turn = (turn + 1) % regions.len();
         let tg = Instant::now();
-        let Some(frame) = grabber.grab(&regions[turn], &w) else { continue };
+        let Some(frame) = grabbers[turn].grab(&regions[turn], &w) else { continue };
         STATS.add("награды·захват", ms(tg));
         if let Some((x0, y0, x1, y1)) = gate.check(turn, &frame) {
             if Instant::now() >= quiet_until {
@@ -564,7 +570,7 @@ fn reward_loop(sh: Arc<Shared>, tx: Sender<Event>, cfg: Value) {
         // повтор пустого чтения: свежий снимок той же области, та же рамка; новое срабатывание детектора важнее
         if queued.is_none() && !busy && recheck.is_some_and(|r| Instant::now() >= r.0) {
             let (_, key, rt, bx, tries, detected) = recheck.take().unwrap();
-            let fr = if rt == turn { Some(frame) } else { grabber.grab(&regions[rt], &w) };
+            let fr = if rt == turn { Some(frame) } else { grabbers[rt].grab(&regions[rt], &w) };
             if let Some(fr) = fr.filter(|f| bx.2 <= f.w && bx.3 <= f.h) {
                 STATS.count("награды·повтор");
                 queued = Some(Job { strip: fr.crop(bx.0, bx.1, bx.2, bx.3), detected, key, turn: rt, bx, tries });
@@ -584,10 +590,24 @@ fn reward_loop(sh: Arc<Shared>, tx: Sender<Event>, cfg: Value) {
 
 // ---------------------------------------------------------------------------- UID
 
+/// Сколько одинаковых прочтений UID нужно, чтобы переключиться на него. Для UID без профиля —
+/// больше (`ocr.uid_confirmations_new`, по умолчанию 5): распознаватель меняет похожие буквы на
+/// цифры (O→0, l→1, S→5…), и шум изредка даёт правдоподобный, но чужой UID; двух прочтений
+/// хватало, чтобы молча переключиться на пустой профиль и писать отметки туда. Новый игрок
+/// переключится чуть позже (5 прочтений раз в 2 с), знакомый UID — как раньше.
+pub fn uid_confirmations(cfg: &Value, known: bool) -> u32 {
+    let need = cfg["ocr"]["uid_confirmations"].as_u64().unwrap_or(2).max(1) as u32;
+    if known {
+        need
+    } else {
+        need.max(cfg["ocr"]["uid_confirmations_new"].as_u64().unwrap_or(5) as u32)
+    }
+}
+
 fn uid_loop(sh: Arc<Shared>, tx: Sender<Event>, cfg: Value) {
     winapi::lower_thread_priority(-2);
     let region = region_of(&cfg, &["regions", "uid"]).unwrap_or(Region::new(35, 1044, 175, 36));
-    let need = cfg["ocr"]["uid_confirmations"].as_u64().unwrap_or(2) as u32;
+    let mut known: std::collections::HashSet<String> = crate::profile::known_profiles(None).into_iter().collect();
     let interval = cfg["capture"]["uid_interval_ms"].as_f64().unwrap_or(2000.0) / 1000.0;
     let ocr = match Ocr::new(1) {
         Ok(o) => o,
@@ -598,12 +618,14 @@ fn uid_loop(sh: Arc<Shared>, tx: Sender<Event>, cfg: Value) {
     };
     let mut grabber = Grabber::new();
     let (mut candidate, mut streak): (Option<String>, u32) = (None, 0);
+    // UID подтверждён и отправлен: дальше читаем реже
+    let mut confirmed = false;
     let mut last_at: Option<Instant> = None;
     while sh.running.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(100));
         let win = *sh.win.lock().unwrap();
         let Some(w) = win else { continue };
-        let every = if streak >= need { interval.max(20.0) } else { interval };
+        let every = if confirmed { interval.max(20.0) } else { interval };
         if last_at.is_some_and(|t| t.elapsed().as_secs_f64() < every) {
             continue;
         }
@@ -619,14 +641,18 @@ fn uid_loop(sh: Arc<Shared>, tx: Sender<Event>, cfg: Value) {
                 } else {
                     candidate = Some(u.clone());
                     streak = 1;
+                    confirmed = false;
                 }
-                if streak == need {
+                if !confirmed && streak >= uid_confirmations(&cfg, known.contains(&u)) {
+                    confirmed = true;
+                    known.insert(u.clone());
                     let _ = tx.send(Event::Uid(u));
                 }
             }
             None => {
                 candidate = None;
                 streak = 0;
+                confirmed = false;
                 let _ = tx.send(Event::UidUnreadable);
             }
         }

@@ -199,7 +199,8 @@
  },
  "ocr": {
   "engine": "rapidocr",
-  "uid_confirmations": 2
+  "uid_confirmations": 2,
+  "uid_confirmations_new": 5
  },
  "updates": {
   "check": null,
