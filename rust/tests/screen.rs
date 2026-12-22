@@ -100,6 +100,7 @@ fn engine() -> Option<Ocr> {
 }
 
 #[test]
+#[ignore = "нужны модели OCR и onnxruntime: SVINOPONOS_MODELS и SVINOPONOS_ORT (из архива релиза); запуск: cargo test -- --include-ignored"]
 fn ocr_reads_uid_and_reward() {
     let Some(ocr) = engine() else { return };
     let shot = Frame::load(&root().join("docs").join("test_screenshot.png")).unwrap();
@@ -166,6 +167,7 @@ fn parcel_notification_fires_gate_once() {
 }
 
 #[test]
+#[ignore = "нужны модели OCR и onnxruntime: SVINOPONOS_MODELS и SVINOPONOS_ORT (из архива релиза); запуск: cargo test -- --include-ignored"]
 fn parcel_and_chest_from_recording_are_marked() {
     use svinoponos::autocollect::Decision;
     let Some(ocr) = engine() else { return };
@@ -203,6 +205,7 @@ fn parcel_and_chest_from_recording_are_marked() {
 // Посылка #215, подобрана в полёте (21.12, 03:22:37): фон за уведомлением движется, детектор новых строк
 // молчит (это похоже на поворот камеры) — worker тогда читает верх колонки по таймеру (MOTION_SCAN_*).
 #[test]
+#[ignore = "нужны модели OCR и onnxruntime: SVINOPONOS_MODELS и SVINOPONOS_ORT (из архива релиза); запуск: cargo test -- --include-ignored"]
 fn parcel_while_flying_is_read_by_motion_scan() {
     use svinoponos::autocollect::Decision;
     let (before, parcel) = (rec("reward_fly_before_1797812555238.jpg"), rec("reward_fly_parcel_1797812557010.jpg"));

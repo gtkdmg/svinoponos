@@ -203,6 +203,7 @@ fn hint_and_code() {
 }
 
 #[test]
+#[ignore = "нужна старая выгрузка markers_cleaned.csv, которой нет в репозитории; запуск: cargo test -- --include-ignored"]
 fn real_base() {
     let Some(cleaned) = cleaned() else { return };
     let (ms, w) = markers::load_markers(&cleaned).unwrap();

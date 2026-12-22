@@ -42,7 +42,8 @@ if exist "%ORTSRC%\onnxruntime.dll" (
 set "SVINOPONOS_ORT=%BIN%\onnxruntime.dll"
 set "SVINOPONOS_MODELS=%BIN%\models"
 echo ---- тесты >> "%LOG%"
-cargo test --release >> "%LOG%" 2>&1
+rem тесты с моделями OCR и скриншотами помечены #[ignore] (на чистой копии их нечем запускать) — здесь запускаем и их
+cargo test --release -- --include-ignored >> "%LOG%" 2>&1
 if errorlevel 1 echo [FAIL] тесты не прошли >> "%LOG%"
 cd /d "%ROOT%"
 if exist "%ROOT%rust_ui_shot.png" del "%ROOT%rust_ui_shot.png"
