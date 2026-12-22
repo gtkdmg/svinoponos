@@ -1,4 +1,4 @@
-SvinoPonos 2.1.5 — навигатор по сундукам, посылкам и загадкам для Silver Palace
+SvinoPonos 2.1.6 — навигатор по сундукам, посылкам и загадкам для Silver Palace
 
 Как запустить
 1. Распакуйте архив целиком в папку, куда можно писать (не в Program Files). Не вынимайте один exe:
@@ -20,7 +20,7 @@ SvinoPonos 2.1.5 — навигатор по сундукам, посылкам 
 Требования: Windows 10 (2004) или 11, 64-бит.
 
 ----------------------------------------------------------------------------------
-SvinoPonos 2.1.5 — chest, parcel and puzzle navigator for Silver Palace
+SvinoPonos 2.1.6 — chest, parcel and puzzle navigator for Silver Palace
 
 1. Extract the whole archive to a folder you can write to (not Program Files); keep onnxruntime.dll
    and the models folder next to svinoponos.exe: they are needed for UID reading and auto-marking.
