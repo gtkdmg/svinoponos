@@ -30,10 +30,10 @@ pub struct Tuning {
 }
 
 /// Курс, градусы. Подобрано на модели поворотов мышью при 25 замерах в секунду: и точнее «догнать последний замер»,
-/// и вчетверо меньше рывков (тест `heading_is_smoother_and_closer_than_plain_smoothing`).
-pub const HEADING: Tuning = Tuning { alpha: 0.85, beta: 0.7, lead: 0.12, omega: 34.0, comp: 0.6, dead: 4.0, jump: 40.0, max_speed: 1500.0 };
+/// и вдвое меньше рывков (тест `heading_is_smoother_and_closer_than_plain_smoothing`).
+pub const HEADING: Tuning = Tuning { alpha: 0.85, beta: 0.7, lead: 0.12, omega: 35.0, comp: 0.6, dead: 4.0, jump: 40.0, max_speed: 1500.0 };
 /// Позиция, ед. карты: замеры реже и шумнее, поэтому поправки мягче.
-pub const POSITION: Tuning = Tuning { alpha: 0.45, beta: 0.1, lead: 0.25, omega: 16.0, comp: 0.7, dead: 4.0, jump: 25.0, max_speed: 900.0 };
+pub const POSITION: Tuning = Tuning { alpha: 0.45, beta: 0.1, lead: 0.25, omega: 17.0, comp: 0.85, dead: 4.0, jump: 25.0, max_speed: 900.0 };
 
 /// Задержка самого показа: кадр появится на экране не сразу.
 const SHOW_DELAY: f64 = 0.008;
