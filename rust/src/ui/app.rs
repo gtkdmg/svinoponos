@@ -95,6 +95,9 @@ struct Listed {
 /// Сколько живёт собранный список: порядок зависит и от позиции, а она меняется каждый кадр.
 const LIST_TTL: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// Как часто проверять, не запущена ли игра от администратора.
+const ADMIN_CHECK: std::time::Duration = std::time::Duration::from_secs(4);
+
 /// Сколько секунд видно уведомление; с кнопкой «Отменить» — дольше, чтобы успеть нажать.
 const TOAST_SECS: f32 = 4.0;
 const TOAST_UNDO_SECS: f32 = 6.0;
@@ -136,6 +139,8 @@ pub struct Options {
     pub demo_pose: Option<(f64, f64, f64)>,
     /// нарисовать наложения прямо в окне (проверка вида без игры)
     pub overlay_preview: bool,
+    /// сразу включить чтение экрана (после перезапуска от администратора)
+    pub start: bool,
     /// открыть вкладку: map | markers | hotkeys
     pub tab: Option<String>,
     /// кадр для калибровки (проверка вида)
@@ -188,6 +193,10 @@ pub struct App {
     game_win: Option<GameWindow>,
     pose_log: Instant,
     toast: Option<Toast>,
+    /// игра запущена от администратора, а программа нет — клавиши в игре не сработают
+    game_above: bool,
+    game_above_check: Option<Instant>,
+    game_above_hidden: bool,
     /// в карточке цели раскрыт список следующих остановок
     next_open: bool,
     /// счётчик изменений точек, отметок, фильтров и плана — по нему устаревают `lists`
@@ -273,6 +282,9 @@ impl App {
             game_win: None,
             pose_log: Instant::now(),
             toast: None,
+            game_above: false,
+            game_above_check: None,
+            game_above_hidden: false,
             next_open: false,
             rev: 0,
             lists: Default::default(),
@@ -336,6 +348,10 @@ impl App {
             Some("toast") => {
                 app.toast_mark(app.markers.first().map_or(1, |m| m.id), "collected");
                 app.next_open = true;
+                Tab::Map
+            }
+            Some("admin") => {
+                app.game_above = true;
                 Tab::Map
             }
             Some("about") => {
@@ -915,6 +931,70 @@ impl App {
                 self.say(tf!("Горячие клавиши заняты другой программой: {}", "Hotkeys used by another program: {}", h.failed.join(", ")));
             }
             self.hk = Some(h);
+        }
+    }
+
+    /// Игра с правами администратора, а мы без них: Windows скрывает от нас нажатия. Проверяем изредка —
+    /// игру могли запустить позже или перезапустить иначе.
+    fn check_game_above(&mut self, ctx: &egui::Context) {
+        if self.opts.screenshot.is_some() {
+            return;
+        }
+        if self.game_above_check.is_none_or(|t| t.elapsed() >= ADMIN_CHECK) {
+            self.game_above_check = Some(Instant::now());
+            let now = winapi::game_above_us(GAME_PROCESS) == Some(true);
+            if now != self.game_above {
+                self.game_above = now;
+                self.game_above_hidden = false;
+                if now {
+                    crate::perf::log("игра запущена от администратора, программа — нет: горячие клавиши в игре не сработают");
+                }
+            }
+        }
+        ctx.request_repaint_after(ADMIN_CHECK);
+    }
+
+    /// Полоса под шапкой: почему не работают клавиши и кнопка перезапуска.
+    fn admin_banner(&mut self, ui: &mut egui::Ui) {
+        if !self.game_above || self.game_above_hidden {
+            return;
+        }
+        let tone = theme::tone(color::WARN);
+        egui::Panel::top("admin").show_separator_line(false).resizable(false)
+            .frame(egui::Frame::new().fill(tone.fill).inner_margin(egui::Margin::symmetric(space::LG as i8, 7)))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(icon::SHIELD_WARNING).font(theme::regular(font::ICON + 3.0)).color(color::WARN));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if theme::icon_button(ui, icon::X, None).on_hover_text(t!("Скрыть", "Hide")).clicked() {
+                            self.game_above_hidden = true;
+                        }
+                        if theme::button_icon(ui, Kind::Secondary, icon::SHIELD_CHECK, t!("Перезапустить от администратора", "Restart as administrator"), None)
+                            .on_hover_text(t!("Windows спросит разрешение. Отметки и настройки сохранены", "Windows will ask for permission. Your marks and settings are saved")).clicked() {
+                            self.restart_elevated(ui.ctx());
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(egui::Label::new(RichText::new(t!(
+                                "Игра запущена от администратора, а SvinoPonos нет: горячие клавиши в игре не сработают.",
+                                "The game runs as administrator and SvinoPonos does not: hotkeys will not work in the game."
+                            )).color(color::TEXT)).wrap());
+                        });
+                    });
+                });
+            });
+    }
+
+    fn restart_elevated(&mut self, ctx: &egui::Context) {
+        let home = std::env::var("SVINOPONOS_HOME").ok();
+        let args = winapi::elevated_args(home.as_deref(), !matches!(self.engine, Engine::Off));
+        match winapi::start_elevated(&args) {
+            // новая копия подождёт, пока эта закроется (см. single_instance)
+            Ok(true) => {
+                crate::perf::log("перезапуск от администратора");
+                ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
+            }
+            Ok(false) => self.say(t!("Перезапуск отменён: разрешение не дано", "Restart cancelled: permission was not given").into()),
+            Err(e) => self.say(tf!("Не удалось перезапустить: {e}", "Could not restart: {e}")),
         }
     }
 
@@ -1633,6 +1713,10 @@ impl eframe::App for App {
         if !ctx.text_edit_focused() && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z)) {
             self.undo();
         }
+        if std::mem::take(&mut self.opts.start) {
+            self.toggle_engine();
+        }
+        self.check_game_above(&ctx);
         self.sync_hotkeys(&ctx);
         self.poll_engine(&ctx);
         self.poll_plan();
@@ -1651,6 +1735,7 @@ impl eframe::App for App {
                 ui.painter().hline(ui.ctx().content_rect().x_range(), r.bottom() - 0.5, egui::Stroke::new(1.0, color::BORDER));
                 self.top_bar(ui);
             });
+        self.admin_banner(ui);
         // колонки уже на узком окне, чтобы карте оставалось место
         let win = ctx.content_rect().width();
         let left_w = (win * 0.17).clamp(size::LEFT_W_MIN, size::LEFT_W);

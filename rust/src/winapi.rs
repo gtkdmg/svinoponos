@@ -282,18 +282,96 @@ mod imp {
     /// Занять именованный мьютекс «одна копия программы». true — заняли (он держится до выхода из
     /// процесса: дескриптор намеренно не закрываем), false — его держит другая запущенная копия.
     pub fn acquire_single_instance(name: &str) -> bool {
-        use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError};
         let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
         unsafe {
             let h = CreateMutexW(std::ptr::null(), 0, wide.as_ptr());
             if h.is_null() {
-                return true; // не вышло создать — не мешаем запуску
+                // «нет доступа» — мьютекс держит копия, запущенная от администратора; иное не мешает запуску
+                return GetLastError() != ERROR_ACCESS_DENIED;
             }
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 CloseHandle(h);
                 return false;
             }
             true
+        }
+    }
+
+    /// Запущен ли процесс с правами администратора (None — не узнали). `pid` None — мы сами.
+    /// Смотрим только сведения о правах, не память процесса.
+    fn elevated(pid: Option<u32>) -> Option<bool> {
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, GetLastError, HANDLE};
+        use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+        unsafe {
+            let proc = match pid {
+                None => GetCurrentProcess(),
+                Some(p) => OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, p),
+            };
+            if proc.is_null() {
+                return None;
+            }
+            let mut token: HANDLE = std::ptr::null_mut();
+            let opened = OpenProcessToken(proc, TOKEN_QUERY, &mut token) != 0;
+            let denied = !opened && GetLastError() == ERROR_ACCESS_DENIED;
+            if pid.is_some() {
+                CloseHandle(proc);
+            }
+            if !opened {
+                // к своим обычным процессам доступ есть всегда; отказ — признак более высоких прав
+                return (denied && pid.is_some()).then_some(true);
+            }
+            let mut e = TOKEN_ELEVATION { TokenIsElevated: 0 };
+            let mut n = 0u32;
+            let ok = GetTokenInformation(token, TokenElevation, (&mut e as *mut TOKEN_ELEVATION).cast(), size_of::<TOKEN_ELEVATION>() as u32, &mut n);
+            CloseHandle(token);
+            (ok != 0).then_some(e.TokenIsElevated != 0)
+        }
+    }
+
+    unsafe extern "system" fn collect_pids(h: HWND, out: isize) -> i32 {
+        unsafe {
+            if IsWindowVisible(h) != 0 {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(h, &mut pid);
+                let v = &mut *(out as *mut Vec<u32>);
+                if !v.contains(&pid) {
+                    v.push(pid);
+                }
+            }
+        }
+        1
+    }
+
+    /// Игра запущена от администратора, а мы нет: Windows не покажет нам нажатия, пока её окно впереди.
+    /// None — игра не найдена. Окно игры может быть и не на переднем плане.
+    pub fn game_above_us(process: &str) -> Option<bool> {
+        if elevated(None) != Some(false) {
+            return Some(false);
+        }
+        let mut pids: Vec<u32> = Vec::new();
+        unsafe { EnumWindows(Some(collect_pids), &mut pids as *mut Vec<u32> as isize) };
+        let pid = pids.into_iter().find(|p| process_name(*p).eq_ignore_ascii_case(process))?;
+        elevated(Some(pid))
+    }
+
+    /// Запустить эту же программу с правами администратора (Windows спросит разрешение).
+    /// Ok(false) — в запросе нажали «Нет».
+    pub fn start_elevated(args: &str) -> Result<bool, String> {
+        use windows_sys::Win32::Foundation::{ERROR_CANCELLED, GetLastError};
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let wide = |s: &std::ffi::OsStr| -> Vec<u16> { std::os::windows::ffi::OsStrExt::encode_wide(s).chain(std::iter::once(0)).collect() };
+        let dir = exe.parent().map(|d| wide(d.as_os_str())).unwrap_or_else(|| vec![0]);
+        let (verb, file, args) = (wide("runas".as_ref()), wide(exe.as_os_str()), wide(args.as_ref()));
+        unsafe {
+            let r = windows_sys::Win32::UI::Shell::ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), file.as_ptr(), args.as_ptr(), dir.as_ptr(), SW_SHOWNORMAL);
+            if r as isize > 32 {
+                return Ok(true);
+            }
+            match GetLastError() {
+                ERROR_CANCELLED => Ok(false),
+                e => Err(format!("Windows {e}")),
+            }
         }
     }
 
@@ -375,6 +453,12 @@ mod imp {
         }
     }
     pub fn ensure_queue() {}
+    pub fn game_above_us(_process: &str) -> Option<bool> {
+        None
+    }
+    pub fn start_elevated(_args: &str) -> Result<bool, String> {
+        Err("только в Windows".into())
+    }
     pub fn acquire_single_instance(_name: &str) -> bool {
         true
     }
@@ -391,8 +475,34 @@ mod imp {
     pub fn post_quit(_tid: u32) {}
 }
 
-pub use imp::{Grabber, animations_enabled, exclude_from_capture, foreground_game_window, keep_topmost, key_down, make_overlay, show_no_activate, own_window_by_title, lower_process_priority,
+pub use imp::{Grabber, game_above_us, start_elevated, animations_enabled, exclude_from_capture, foreground_game_window, keep_topmost, key_down, make_overlay, show_no_activate, own_window_by_title, lower_process_priority,
               lower_thread_priority, set_dpi_awareness, acquire_single_instance};
+
+/// Аргументы для перезапуска от администратора. Переменные среды новому процессу не достаются, поэтому своя
+/// папка данных передаётся явно.
+pub fn elevated_args(home: Option<&str>, reading: bool) -> String {
+    let mut a = String::new();
+    if let Some(h) = home.map(|h| h.trim_end_matches(['\\', '/'])).filter(|h| !h.is_empty() && !h.contains('"')) {
+        a.push_str(&format!("--home \"{h}\""));
+    }
+    if reading {
+        a.push_str(if a.is_empty() { "--start" } else { " --start" });
+    }
+    a
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn elevated_args_keep_data_folder_and_reading() {
+        assert_eq!(elevated_args(None, false), "");
+        assert_eq!(elevated_args(None, true), "--start");
+        assert_eq!(elevated_args(Some("C:\\My Data\\"), true), "--home \"C:\\My Data\" --start");
+        assert_eq!(elevated_args(Some(""), false), "");
+    }
+}
 
 impl Grabber {
     /// Область эталона 1920×1080, пересчитанная под окно игры.

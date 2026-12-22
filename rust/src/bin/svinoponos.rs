@@ -3,6 +3,8 @@
 //!   svinoponos --screenshot out.png  — снимок окна в файл и выход (проверка вида)
 //!   --size 1600x900                  — размер окна
 //!   --pose x,y,heading               — показать игрока (для снимка)
+//!   --home папка                     — папка данных (как SVINOPONOS_HOME; для перезапуска от администратора)
+//!   --start                          — сразу включить чтение экрана
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use std::path::PathBuf;
@@ -87,6 +89,10 @@ fn single_instance() -> bool {
 }
 
 fn main() -> eframe::Result {
+    if let Some(h) = arg("--home") {
+        // SAFETY: первая строка main, других потоков ещё нет
+        unsafe { std::env::set_var("SVINOPONOS_HOME", h) };
+    }
     // снимок окна для проверки вида — без вопросов
     if arg("--screenshot").is_none() {
         if !single_instance() {
@@ -104,6 +110,7 @@ fn main() -> eframe::Result {
     let opts = Options {
         screenshot: arg("--screenshot").map(PathBuf::from),
         tab: arg("--tab"),
+        start: std::env::args().any(|a| a == "--start"),
         calib_image: arg("--calib-image").map(PathBuf::from),
         overlay_preview: std::env::args().any(|a| a == "--overlay-preview"),
         demo_pose: arg("--pose").and_then(|s| {

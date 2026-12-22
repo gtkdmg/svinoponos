@@ -109,6 +109,8 @@ If the city grew in the game, take the new map from the tracker: "⋯" → "Upda
 Hotkeys (all with Ctrl+Alt): F8 — Collected, F9 — Postpone, F10 — Not there, F6 — Un-collect, F7 — Start / Stop,
 F11 — arrow, F12 — minimap. Change them on the **Hotkeys** tab: F1–F24, the numpad and the side mouse buttons
 all work. Hotkeys are only active while the game is focused, so they never get in the way of other apps.
+If the game runs as administrator, SvinoPonos must run as administrator too, otherwise Windows hides key presses from
+it. The app warns you about this and offers to restart.
 
 The interface language — English or Russian — is switched in "⋯" → "Language / Язык".
 
