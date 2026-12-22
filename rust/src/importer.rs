@@ -447,7 +447,9 @@ fn json_int(v: &Value) -> Option<i64> {
 fn json_f64(v: &Value) -> Option<f64> {
     match v {
         Value::Number(n) => n.as_f64(),
-        Value::String(s) => s.trim().parse().ok(),
+        // строки «NaN», «inf» из данных сайта Rust тоже разбирает как числа: такие точки дали бы
+        // координаты NaN или переполнение в сетке поиска соседей — отбрасываем
+        Value::String(s) => s.trim().parse::<f64>().ok().filter(|f| f.is_finite()),
         Value::Bool(b) => Some(*b as i64 as f64),
         _ => None,
     }
@@ -792,9 +794,7 @@ pub fn write_rows(path: &Path, rows: &[Row]) -> Result<(), String> {
             std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
         }
     }
-    let tmp = path.with_extension("csv.tmp");
-    std::fs::write(&tmp, &buf).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+    crate::paths::write_atomic(path, &buf).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 // ====================================================================== сведение
@@ -1510,13 +1510,21 @@ impl TrackerMap {
 
 pub fn tracker_map(raw: &Value) -> Option<TrackerMap> {
     let m = raw.get("map")?;
-    Some(TrackerMap {
+    let t = TrackerMap {
         width: m.get("width")?.as_f64()?,
         height: m.get("height")?.as_f64()?,
         tile: m.get("tileSize").and_then(Value::as_u64).unwrap_or(crate::maplayout::TILE as u64) as usize,
         tiles: m.get("tiles").and_then(Value::as_str).unwrap_or_default().to_string(),
-    })
+    };
+    // данные с сайта: нелепый размер (width: 1e9, tileSize: 1) дал бы сетку в миллиарды тайлов,
+    // и проверка карты зависла бы, съев всю память. Не больше 999 тайлов по стороне — как в именах
+    // тайлов (maplayout::parse_tile_name)
+    let side = |len: f64| len.is_finite() && len > 0.0 && (len / t.tile as f64).ceil() <= MAX_TILES_PER_SIDE;
+    ((64..=8192).contains(&t.tile) && side(t.width) && side(t.height)).then_some(t)
 }
+
+/// Больше тайлов по стороне карта быть не может (имена тайлов — до трёх цифр).
+const MAX_TILES_PER_SIDE: f64 = 999.0;
 
 /// Запись базы от трекера, которой на трекере больше нет в прежнем виде.
 #[derive(Debug, Clone, PartialEq)]
@@ -1682,7 +1690,7 @@ pub fn update_from_sources(base_csv: &Path, out_csv: &Path, src: &Sources, opts:
                 let fmt = serde_json::ser::PrettyFormatter::with_indent(b" ");
                 let mut ser = serde_json::Serializer::with_formatter(&mut buf, fmt);
                 serde::Serialize::serialize(&Value::Object(expl.clone()), &mut ser).map_err(|e| e.to_string())?;
-                match std::fs::create_dir_all(dir).and_then(|_| std::fs::write(dir.join("exploration.json"), &buf)) {
+                match std::fs::create_dir_all(dir).and_then(|_| crate::paths::write_atomic(&dir.join("exploration.json"), &buf)) {
                     Ok(()) => {
                         rep.exploration_saved = true;
                         lines.push(format!("silverpalace.life: заданий исследования {total} в {} видах (сохранено в exploration.json)", expl.len()));
@@ -1714,7 +1722,7 @@ pub fn update_from_sources(base_csv: &Path, out_csv: &Path, src: &Sources, opts:
     if out_csv.exists() {
         let stem = out_csv.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let ext = out_csv.extension().map(|s| format!(".{}", s.to_string_lossy())).unwrap_or_default();
-        let bak = out_csv.with_file_name(format!("{stem}.bak-{}{ext}", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+        let bak = crate::paths::unique_path(out_csv.with_file_name(format!("{stem}.bak-{}{ext}", chrono::Local::now().format("%Y%m%d-%H%M%S"))));
         std::fs::copy(out_csv, &bak).map_err(|e| format!("резервная копия {}: {e}", bak.display()))?;
         lines.push(format!("Резервная копия базы: {}", bak.file_name().unwrap_or_default().to_string_lossy()));
         rep.backup = Some(bak);

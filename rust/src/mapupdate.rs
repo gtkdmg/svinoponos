@@ -241,6 +241,23 @@ pub fn apply(p: &Prepared, map_dir: &Path, base_csv: Option<&Path>) -> Result<Ap
             out.shifted = Some(maplayout::shift_markers_csv(base, o.dx as f64, o.dy as f64)?);
         }
     }
+    let r = swap_map(p, map_dir, &mut out);
+    if let Err(e) = r {
+        // карта осталась прежней — значит, и точки должны остаться прежними: вернуть базу из копии
+        // до сдвига, иначе точки съедут относительно старой карты
+        if let (Some((_, bak)), Some(base)) = (&out.shifted, base_csv)
+            && let Err(e2) = std::fs::read(bak).and_then(|b| crate::paths::write_atomic(base, &b)) {
+            return Err(format!("{e}\n{}", crate::tf!(
+                "Базу точек вернуть не удалось ({e2}): восстановите её вручную из {}",
+                "Could not restore the marker database ({e2}): restore it by hand from {}", bak.display())));
+        }
+        return Err(e);
+    }
+    Ok(out)
+}
+
+/// Записать сведения о карте во временную папку и поменять папки местами (прежняя карта — в копию).
+fn swap_map(p: &Prepared, map_dir: &Path, out: &mut Applied) -> Result<(), String> {
     // история сдвигов переходит из прежнего map.json
     if let Ok(old) = std::fs::read_to_string(map_dir.join(maplayout::MAP_JSON)) {
         let _ = std::fs::write(p.staging.join("map.prev.json"), old);
@@ -250,19 +267,21 @@ pub fn apply(p: &Prepared, map_dir: &Path, base_csv: Option<&Path>) -> Result<Ap
     write_version(&p.staging, &p.version)?;
     if map_dir.is_dir() {
         let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-        let backup = map_dir.with_file_name(format!("map.bak-{stamp}"));
+        let backup = crate::paths::unique_path(map_dir.with_file_name(format!("map.bak-{stamp}")));
         std::fs::rename(map_dir, &backup).map_err(|e| format!("{}: {e}", map_dir.display()))?;
         out.map_backup = Some(backup);
     }
     if let Err(e) = std::fs::rename(&p.staging, map_dir) {
         // вернуть прежнюю карту на место
-        if let Some(b) = &out.map_backup {
-            let _ = std::fs::rename(b, map_dir);
+        if let Some(b) = out.map_backup.take()
+            && let Err(e2) = std::fs::rename(&b, map_dir) {
+            return Err(format!("{}: {e}\n{}", map_dir.display(), crate::tf!(
+                "Прежнюю карту вернуть не удалось ({e2}): она в {}", "Could not put the previous map back ({e2}): it is in {}", b.display())));
         }
         return Err(format!("{}: {e}", map_dir.display()));
     }
     maplayout::reload();
-    Ok(out)
+    Ok(())
 }
 
 /// Перенести список сдвигов из прежнего map.json (map.prev.json) в новый.

@@ -15,6 +15,42 @@ fn root() -> PathBuf {
     }
 }
 
+/// Надёжная запись файла: во временный рядом, дождаться, пока он ляжет на диск, и только потом
+/// подменить им прежний. Сбой программы или отключение питания оставляют либо прежний файл, либо
+/// новый целиком — но не пустой и не обрезанный (без sync_all после отключения питания на месте
+/// файла мог оказаться пустой).
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)
+}
+
+/// Имя для новой резервной копии: `path`, а если такой файл или папка уже есть (две копии за одну
+/// секунду) — `имя_2.расширение`, `имя_3…`, чтобы вторая копия не затёрла первую. «_» идёт после
+/// «.» при сортировке по имени, так что копия `_2` и считается более новой (список копий профиля).
+pub fn unique_path(path: PathBuf) -> PathBuf {
+    if !path.exists() {
+        return path;
+    }
+    let name = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    // «map.bak-20261222-101010» — без расширения: номер в конец; «a.bak-…csv» — перед расширением
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.contains('-') => (s.to_string(), format!(".{e}")),
+        _ => (name.clone(), String::new()),
+    };
+    (2..)
+        .map(|i| path.with_file_name(format!("{stem}_{i}{ext}")))
+        .find(|p| !p.exists())
+        .unwrap_or(path)
+}
+
 /// Папка с данными рядом с программой («переносная» версия).
 pub const DATA_FOLDER: &str = "data";
 /// Записка в старой папке после переезда данных.
