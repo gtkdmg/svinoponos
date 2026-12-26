@@ -32,6 +32,7 @@ use crate::{t, tf};
 use crate::worker::{Event, Worker};
 
 mod arrow_settings;
+mod target_settings;
 mod calibration;
 mod hotkeys_tab;
 mod map_wizard;
@@ -461,7 +462,7 @@ impl App {
     }
 
     /// Точки маршрута (как _pool_for): у «Эффективного способа» слой не ограничивается, лишние отбрасываются.
-    fn pool_for(&self, preset: &str) -> Vec<Marker> {
+    fn pool_for(&self, preset: &str, hidden: &crate::config::HiddenTargets) -> Vec<Marker> {
         let types = self.cfg.presets().into_iter().find(|(n, _)| n == preset).and_then(|(_, t)| t);
         let efficient = preset == EFFICIENT;
         let district = self.nav_str("district");
@@ -486,7 +487,8 @@ impl App {
             statuses: Some(statuses),
             id_query: None,
         };
-        let base: Vec<Marker> = markers::filter_markers(&self.markers, &f).into_iter().cloned().collect();
+        let base: Vec<Marker> = markers::filter_markers(self.markers.iter().filter(|m| !hidden.contains(m)), &f)
+            .into_iter().cloned().collect();
         if !efficient {
             return base;
         }
@@ -504,19 +506,24 @@ impl App {
         self.rev += 1;
         self.state = self.markers.iter().map(|m| (m.id, self.st(m.id))).collect();
         let mut names: Vec<String> = self.cfg.presets().into_iter().map(|(n, _)| n).collect();
+        if let Some(i) = names.iter().position(|n| n == crate::config::CUSTOM) {
+            let custom = names.remove(i);
+            names.insert(0, custom);
+        }
         if let Some(i) = names.iter().position(|n| n == EFFICIENT) {
             let e = names.remove(i);
             names.insert(0, e);
         }
+        let hidden = self.cfg.hidden_targets();
         self.routes = names
             .into_iter()
             .map(|name| {
-                let pool = self.pool_for(&name);
+                let pool = self.pool_for(&name, &hidden);
                 let left = pool.iter().filter(|m| matches!(self.state[&m.id].as_str(), "remaining" | "postponed")).count();
                 RouteCard { total: pool.len(), left, name }
             })
             .collect();
-        self.pool = self.pool_for(&self.preset());
+        self.pool = self.pool_for(&self.preset(), &hidden);
         self.ensure_plan();
         self.retarget();
     }
@@ -597,7 +604,7 @@ impl App {
 
     fn retarget(&mut self) {
         // выбранная вручную взятая точка держится целью, пока её не вернут или не выберут другую
-        if self.router.locked && self.router.current.as_ref().is_some_and(|c| self.st(c.id) == "collected") {
+        if self.router.locked && self.router.current.as_ref().is_some_and(|c| self.st(c.id) == "collected" && self.pool.iter().any(|m| m.id == c.id)) {
             self.target = self.router.current.clone();
             return;
         }
@@ -847,7 +854,11 @@ impl App {
         if !enabled {
             return;
         }
-        let state = self.state.clone();
+        let mut state = self.state.clone();
+        let hidden = self.cfg.hidden_targets();
+        for m in self.markers.iter().filter(|m| hidden.contains(m)) {
+            state.insert(m.id, "hidden".into());
+        }
         let st = move |id: i64| state.get(&id).cloned().unwrap_or_else(|| "remaining".into());
         let fix_age = self.live.last_fix.map_or(f64::INFINITY, |t| t.elapsed().as_secs_f64());
         // сначала текущая позиция, потом — где игрок был, когда уведомление появилось и чуть раньше
@@ -1207,6 +1218,10 @@ impl App {
     }
 
     fn left_panel(&mut self, ui: &mut egui::Ui) {
+        if theme::button_icon(ui, Kind::Secondary, icon::GEAR, t!("Выбрать цели", "Choose targets"), Some(ui.available_width())).clicked() {
+            self.dialog = Some(Dialog::Targets(target_settings::TargetSettings::new(&self.cfg)));
+        }
+        ui.add_space(space::XS);
         if ui.available_height() < 640.0 {
             // низкое окно: маршруты и настройки одной прокруткой, иначе маршрутам не остаётся места
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -1369,8 +1384,18 @@ impl App {
         if tight {
             ui.spacing_mut().item_spacing.y = 6.0;
         }
-        theme::caption_icon(ui, icon::CROSSHAIR, t!("Текущая цель", "Current target"));
         let target = self.target.clone();
+        ui.horizontal(|ui| {
+            theme::caption_icon(ui, icon::CROSSHAIR, t!("Текущая цель", "Current target"));
+            if let Some(m) = &target {
+                if theme::button_icon(ui, Kind::Ghost, icon::EYE_SLASH, t!("Скрыть", "Hide"), None)
+                    .on_hover_text(t!("Скрыть эту точку во всех маршрутах", "Hide this point on every route")).clicked() {
+                    let mut hidden = self.cfg.hidden_targets();
+                    hidden.ids.insert(m.id);
+                    self.apply_targets(None, &hidden);
+                }
+            }
+        });
         // новая цель проявляется, её значок слегка подпрыгивает
         let (fresh, _) = anim::since_change(ui.ctx(), egui::Id::unique("target-card"), target.as_ref().map(|m| m.id), anim::SLOW);
         let next: Vec<Marker> = if target.is_some() && !tight && self.next_open { self.next_stops(4) } else { vec![] };

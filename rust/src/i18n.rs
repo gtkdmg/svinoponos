@@ -92,6 +92,7 @@ const DICT: &[(&str, &str)] = &[
     ("Эффективный способ сделать 100%", "Most efficient way to 100%"),
     ("100% исследования", "100% exploration"),
     ("Сундуки", "Chests"),
+    ("Свои цели", "Custom targets"),
     ("Сундуки и почтовые ящики", "Chests and postboxes"),
     ("Посылки", "Parcels"),
     ("Сундуки, сейфы и загадки", "Chests, safes and puzzles"),

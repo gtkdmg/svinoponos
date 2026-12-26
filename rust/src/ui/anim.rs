@@ -153,7 +153,9 @@ mod tests {
         let id = Id::unique("anim-test");
         let frame = |time: f64, target: f32| {
             let mut got = 0.0;
-            let out = ctx.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |ui| got = value(ui.ctx(), id, target, SLOW));
+            let mut out = ctx.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |ui| got = value(ui.ctx(), id, target, SLOW));
+            // Тест выполняет кадр без рендерера, поэтому отбрасываем обновления текстур.
+            out.textures_delta.clear();
             (got, out.viewport_output[&egui::ViewportId::ROOT].repaint_delay.is_zero())
         };
         for i in 0..5 {

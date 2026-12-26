@@ -97,6 +97,38 @@ fn config_reads_python_file() {
 }
 
 #[test]
+fn custom_targets_share_progress() {
+    let dir = home().join("custom_targets");
+    let path = dir.join("config.json");
+    let mut cfg = Config::open(path.clone());
+    cfg.save_targets(Some(&[2, 121].into()), &Default::default()).unwrap();
+    let mut cfg = Config::open(path.clone());
+    assert_eq!(cfg.nav()["preset"], config::CUSTOM);
+    let mut profile = Profile::open("4000000000", Some(dir)).unwrap();
+    let points = [Marker::simple(42, 0., 0., 2, "surface", "confirmed", ""),
+                  Marker::simple(43, 1., 1., 121, "surface", "confirmed", "")];
+    let remaining = |cfg: &Config, profile: &Profile, name: &str| {
+        let ids = cfg.presets().into_iter().find(|(n, _)| n == name).unwrap().1.unwrap();
+        let filter = Filter { types: Types::Only(ids.into_iter().collect()), ..Default::default() };
+        markers::filter_markers(&points, &filter).iter()
+            .filter(|m| profile.status(m.id) == "remaining").map(|m| m.id).collect::<Vec<_>>()
+    };
+    assert_eq!(remaining(&cfg, &profile, "Сундуки"), [42]);
+    assert_eq!(remaining(&cfg, &profile, config::EFFICIENT), [42]);
+    profile.set_status(42, "collected", true).unwrap();
+    assert!(remaining(&cfg, &profile, config::EFFICIENT).is_empty());
+    assert_eq!(remaining(&cfg, &profile, config::CUSTOM), [43]);
+    profile.undo();
+    assert_eq!(remaining(&cfg, &profile, config::CUSTOM), [42, 43]);
+    let hidden = config::HiddenTargets { ids: [42].into(), types: [121].into() };
+    cfg.save_targets(None, &hidden).unwrap();
+    let saved = Config::open(path.clone()).hidden_targets();
+    assert!(points.iter().all(|m| saved.contains(m)));
+    cfg.save_targets(Some(&Default::default()), &Default::default()).unwrap();
+    assert!(remaining(&Config::open(path), &profile, config::CUSTOM).is_empty());
+}
+
+#[test]
 fn profile_undo_backup() {
     let dir = home().join("prof");
     let mut p = Profile::open("4000000000", Some(dir.clone())).unwrap();

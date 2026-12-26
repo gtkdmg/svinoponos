@@ -14,6 +14,7 @@ use crate::{paths, py_round};
 pub const REF_W: f64 = 1920.0;
 pub const REF_H: f64 = 1080.0;
 pub const EFFICIENT: &str = "Эффективный способ сделать 100%";
+pub const CUSTOM: &str = "Свои цели";
 /// Маршрут из точек, которые никто не подтвердил: спорные у трекера и пропавшие с него.
 /// Во всех остальных маршрутах точки «пропала с трекера» не показываются, что бы ни стояло в фильтре статусов.
 pub const UNCONFIRMED: &str = "Неподтверждённые";
@@ -66,6 +67,18 @@ impl Region {
     fn from_json(v: &Value) -> Option<Region> {
         let g = |k: &str| v.get(k).and_then(Value::as_f64).map(|f| f as i64);
         Some(Region::new(g("x")?, g("y")?, g("w")?, g("h")?))
+    }
+}
+
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
+pub struct HiddenTargets {
+    pub ids: BTreeSet<i64>,
+    pub types: BTreeSet<i64>,
+}
+
+impl HiddenTargets {
+    pub fn contains(&self, m: &crate::markers::Marker) -> bool {
+        self.ids.contains(&m.id) || self.types.contains(&m.type_id)
     }
 }
 
@@ -215,6 +228,19 @@ impl Config {
     pub fn set_nav(&mut self, key: &str, value: Value) -> std::io::Result<()> {
         self.data["navigation"][key] = value;
         self.save()
+    }
+
+    pub fn save_targets(&mut self, custom: Option<&BTreeSet<i64>>, hidden: &HiddenTargets) -> std::io::Result<()> {
+        let previous = self.data.clone();
+        if let Some(types) = custom {
+            self.data["presets"][CUSTOM] = json!(types);
+            self.data["navigation"]["preset"] = json!(CUSTOM);
+        }
+        self.set_nav("hidden", json!(hidden)).inspect_err(|_| self.data = previous)
+    }
+
+    pub fn hidden_targets(&self) -> HiddenTargets {
+        serde_json::from_value(self.data["navigation"]["hidden"].clone()).unwrap_or_default()
     }
 
     /// Проверять ли обновления на GitHub: None — пользователь ещё не ответил (окно при запуске),

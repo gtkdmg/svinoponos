@@ -38,6 +38,7 @@ use crate::i18n;
 use crate::{t, tf};
 
 pub(super) enum Dialog {
+    Targets(super::target_settings::TargetSettings),
     Import { res: MatchResult, total: usize },
     Paste(String),
     Restore(Vec<PathBuf>),
@@ -374,12 +375,13 @@ impl App {
 
     // ------------------------------------------------------------ окна
     pub(super) fn dialogs(&mut self, ctx: &egui::Context) {
-        let Some(dlg) = self.dialog.take() else { return };
+        let Some(mut dlg) = self.dialog.take() else { return };
         let mut keep = true;
         let mut next: Option<Dialog> = None;
         let modal = egui::Modal::new(egui::Id::unique("dialog")).frame(theme::dialog_frame());
         let resp = modal.show(ctx, |ui| {
-            match &dlg {
+            match &mut dlg {
+                Dialog::Targets(types) => self.target_settings(ui, types, &mut keep),
                 Dialog::Info(title, text) => {
                     ui.set_max_width(460.0);
                     theme::dialog_title(ui, icon::INFO, title, color::PLAYER);
