@@ -9,6 +9,8 @@ to go. Open the full map in the app to plan your route and check progress by dis
 
 SvinoPonos is a free, unofficial companion app. It keeps a separate progress log for each game account.
 
+[![City map with an exploration route, current target and distance to it](docs/interface/route-en.png)](docs/interface/route-en.png)
+
 ## Quick start
 
 You need 64-bit Windows 10 version 2004 or later, or Windows 11.
@@ -63,6 +65,10 @@ The **Settings** tab has five sections.
   categories from all routes while preserving progress. If a point disappears, check **Hidden**.
 - With automatic marking enabled, the app uses reward notifications to mark points as collected.
   To correct a mistake, click **Undo** or press `Ctrl+Z` in the app with the cursor outside any text field.
+
+| Marker catalog | Minimap settings |
+| :---: | :---: |
+| [![Marker list with search and category filters](docs/interface/markers-en.png)](docs/interface/markers-en.png) | [![Preview of the minimap icons and the dotted line to the target](docs/interface/minimap-en.png)](docs/interface/minimap-en.png) |
 
 ## Hotkeys
 
