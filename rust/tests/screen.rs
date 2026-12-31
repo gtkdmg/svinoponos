@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use svinoponos::collect::{ChangeGate, reward_groups, reward_lines};
 use svinoponos::frame::Frame;
 use svinoponos::hotkeys::{self, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, combo_active, normalize, parse_hotkey};
-use svinoponos::ocr::{self, Ocr, parse_uid};
+use svinoponos::ocr::{Ocr, parse_uid};
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
@@ -85,36 +85,85 @@ fn change_gate_finds_new_line() {
     assert!(g.check(0, &lit).is_none()); // ничего не изменилось
 }
 
-fn engine() -> Option<Ocr> {
-    if ocr::models_dir().is_none() {
-        eprintln!("нет моделей — проверка OCR пропущена");
-        return None;
-    }
-    match Ocr::new(2) {
-        Ok(o) => Some(o),
-        Err(e) => {
-            eprintln!("OCR недоступен ({e}) — проверка пропущена");
-            None
+fn engine() -> Ocr {
+    Ocr::new(2).expect("Для проверки OCR нужны модели и рабочая библиотека ONNX Runtime")
+}
+
+#[test]
+fn ocr_check_rejects_an_empty_explicit_models_dir() {
+    let d = tempfile::tempdir().unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_svinoponos-ocr"))
+        .env("SVINOPONOS_MODELS", d.path())
+        .arg("--check").arg(root().join("rust/tests/data/reward_strip.png")).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("SVINOPONOS_MODELS"));
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "нужен полный комплект OCR для проверки build_rust.bat на неполных копиях"]
+fn windows_build_rejects_missing_or_empty_ocr_files() {
+    use std::fs;
+    use svinoponos::ocr::{DET_MODEL, REC_MODEL, models_dir};
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path();
+    let rust = base.join("rust");
+    fs::create_dir_all(rust.join("ort")).unwrap();
+    fs::create_dir_all(rust.join("models")).unwrap();
+    fs::create_dir_all(base.join("rust_bin/models")).unwrap();
+    fs::copy(root().join("build_rust.bat"), base.join("build_rust.bat")).unwrap();
+    fs::copy(root().join("rust/Cargo.toml"), rust.join("Cargo.toml")).unwrap();
+    let models = models_dir().expect("нужны обе модели OCR");
+    let dll = std::env::var_os("SVINOPONOS_ORT").map(PathBuf::from).unwrap_or_else(|| root().join("rust/ort/onnxruntime.dll"));
+    for src in [dll.clone(), dll.with_file_name("onnxruntime_providers_shared.dll"), models.join(DET_MODEL), models.join(REC_MODEL)] {
+        let name = src.file_name().unwrap();
+        let lib = src.extension().unwrap() == "dll";
+        let dst = rust.join(if lib { "ort" } else { "models" }).join(name);
+        // Даже когда в rust_bin лежит старая копия, нужен файл именно из исходного комплекта.
+        fs::copy(&src, base.join(if lib { "rust_bin" } else { "rust_bin/models" }).join(name)).unwrap();
+        for empty in [false, true] {
+            if empty { fs::write(&dst, []).unwrap(); }
+            let out = std::process::Command::new("cmd.exe").current_dir(base)
+                .args(["/d", "/c", r".\build_rust.bat", "--test"]).env("TEMP", base).env("TMP", base).output().unwrap();
+            let log = fs::read_to_string(base.join("rust_build_log.txt")).unwrap();
+            assert_eq!(out.status.code(), Some(1), "{log}");
+            assert!(log.lines().any(|l| l.starts_with("[FAIL]") && l.contains(name.to_str().unwrap())), "{log}");
+            assert!(!log.contains("[OK]") && !rust.join("target").exists(), "{log}");
         }
+        fs::copy(&src, dst).unwrap();
     }
 }
 
 #[test]
-#[ignore = "нужны модели OCR и onnxruntime: SVINOPONOS_MODELS и SVINOPONOS_ORT (из архива релиза); запуск: cargo test -- --include-ignored"]
+#[ignore = "нужны модели OCR и ONNX Runtime (SVINOPONOS_MODELS и SVINOPONOS_ORT)"]
 fn ocr_reads_uid_and_reward() {
-    let Some(ocr) = engine() else { return };
-    let shot = Frame::load(&root().join("docs").join("test_screenshot.png")).unwrap();
-    let uid = ocr.read_uid(&shot.crop(35, 1044, 210, 1080)).unwrap();
-    // в копии с закрашенным UID строка не читается — это тоже правильный результат
-    assert!(uid.as_deref().is_none_or(|u| u.len() == 10 && u.starts_with("4000")), "{uid:?}");
+    let ocr = engine();
+    // Синтетическая строка вместо номера со скриншота. Проверяем оба исхода распознавания.
+    let mut uid = Frame::new(62, 11);
+    assert_eq!(ocr.read_uid(&uid.upscale_nearest(3)).unwrap(), None);
+    for i in 0..10 {
+        let digit = if i == 0 { ["00010", "00110", "01010", "10010", "11111", "00010", "00010"] }
+                    else { ["01110", "10001", "10001", "10001", "10001", "10001", "01110"] };
+        for (y, row) in digit.iter().enumerate() {
+            for (x, b) in row.bytes().enumerate() {
+                let j = 3 * ((y + 2) * uid.w + i * 6 + x + 1);
+                if b == b'1' { uid.data[j..j + 3].fill(255); }
+            }
+        }
+    }
+    assert_eq!(ocr.read_uid(&uid.upscale_nearest(3)).unwrap().as_deref(), Some("4000000000"));
     let strip = Frame::load(&root().join("rust").join("tests").join("data").join("reward_strip.png")).unwrap();
     let lines = ocr.read_reward_strip(&strip).unwrap();
     assert_eq!(reward_lines(&lines).len(), 2, "{lines:?}");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_svinoponos-ocr"))
+        .arg("--check").arg(root().join("rust/tests/data/reward_parcel_gone.jpg")).output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "отсутствие наград нельзя засчитывать как успех");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("[FAIL]"));
 }
 
 // ---------------------------------------------------------------- автоотметка по записи из игры
-// Кадры записи (область наград 1360,80 560×850 с основного монитора 1920×1080):
-// посылка #115 «отерянная по x1» (22:20:33), тот же вид без уведомления (22:20:36), сундук #1735 (22:20:03–05).
+// Фрагменты области наград 560×850 без UID.
+// Посылка #115 «отерянная по x1», тот же вид без уведомления и сундук #1735.
 
 fn rec(name: &str) -> Frame {
     Frame::load(&root().join("rust").join("tests").join("data").join(name)).unwrap()
@@ -145,7 +194,7 @@ fn parcel_group_from_truncated_ocr() {
         assert_eq!(reward_lines(&v(&[l])).len(), 1, "{l}");
     }
     assert_eq!(reward_groups(&v(&["x1000", "Ka06o BCeM》,x2", "Repertoire x2"])), None);
-    // подсказки управления из записи 21.12 07:51–07:52 — не посылка
+    // подсказки управления не должны засчитываться как посылка
     let prompts = ["OcMOTpeTb", "CnewNTbCA", "BoTH B 3aHOC", "BoNTH B 3aHOC", "PbIBOK", "3axBaTNTb", "npN3BaTb", "CKaKyHa", "08.32", "Alt"];
     assert_eq!(reward_groups(&v(&prompts)), None);
 }
@@ -154,7 +203,7 @@ fn parcel_group_from_truncated_ocr() {
 fn parcel_notification_fires_gate_once() {
     // одиночная строка посылки: детектор срабатывает на появлении и потом молчит, хотя строка ещё на экране —
     // поэтому пустое первое чтение надо повторять (worker::RECHECK_AFTER), второго срабатывания не будет
-    let (gone, parcel) = (rec("reward_parcel_gone_1797794436163.jpg"), rec("reward_parcel_1797794433553.jpg"));
+    let (gone, parcel) = (rec("reward_parcel_gone.jpg"), rec("reward_parcel.jpg"));
     let mut g = ChangeGate::default();
     assert!(g.check(0, &gone).is_none());
     let bx = g.check(0, &blend(&gone, &parcel, 0.85)).expect("уведомление посылки не замечено");
@@ -167,11 +216,11 @@ fn parcel_notification_fires_gate_once() {
 }
 
 #[test]
-#[ignore = "нужны модели OCR и onnxruntime: SVINOPONOS_MODELS и SVINOPONOS_ORT (из архива релиза); запуск: cargo test -- --include-ignored"]
+#[ignore = "нужны модели OCR и ONNX Runtime (SVINOPONOS_MODELS и SVINOPONOS_ORT)"]
 fn parcel_and_chest_from_recording_are_marked() {
     use svinoponos::autocollect::Decision;
-    let Some(ocr) = engine() else { return };
-    let (gone, parcel) = (rec("reward_parcel_gone_1797794436163.jpg"), rec("reward_parcel_1797794433553.jpg"));
+    let ocr = engine();
+    let (gone, parcel) = (rec("reward_parcel_gone.jpg"), rec("reward_parcel.jpg"));
     let mut g = ChangeGate::default();
     g.check(0, &gone);
     let (x0, y0, x1, y1) = g.check(0, &parcel).unwrap();
@@ -188,10 +237,10 @@ fn parcel_and_chest_from_recording_are_marked() {
     assert!(reward_lines(&empty).is_empty(), "{empty:?}");
 
     // сундук: рамка как у детектора на появлении списка
-    let chest = rec("reward_chest_1797794405182.jpg");
+    let chest = rec("reward_chest.jpg");
     let mut gc = ChangeGate::default();
-    gc.check(0, &rec("reward_chest_before_1797794403221.jpg"));
-    let bx = gc.check(0, &blend(&rec("reward_chest_before_1797794403221.jpg"), &chest, 0.5)).unwrap_or((0, 96, 560, 532));
+    gc.check(0, &rec("reward_chest_before.jpg"));
+    let bx = gc.check(0, &blend(&rec("reward_chest_before.jpg"), &chest, 0.5)).expect("детектор не заметил награду сундука");
     let lines = ocr.read_reward_strip(&chest.crop(bx.0, bx.1, bx.2, bx.3)).unwrap();
     let rw = reward_lines(&lines);
     assert!(rw.len() >= 2, "{lines:?}");
@@ -202,18 +251,18 @@ fn parcel_and_chest_from_recording_are_marked() {
     }
 }
 
-// Посылка #215, подобрана в полёте (21.12, 03:22:37): фон за уведомлением движется, детектор новых строк
+// Посылка #215 подобрана в полёте. Фон за уведомлением движется, детектор новых строк
 // молчит (это похоже на поворот камеры) — worker тогда читает верх колонки по таймеру (MOTION_SCAN_*).
 #[test]
-#[ignore = "нужны модели OCR и onnxruntime: SVINOPONOS_MODELS и SVINOPONOS_ORT (из архива релиза); запуск: cargo test -- --include-ignored"]
+#[ignore = "нужны модели OCR и ONNX Runtime (SVINOPONOS_MODELS и SVINOPONOS_ORT)"]
 fn parcel_while_flying_is_read_by_motion_scan() {
     use svinoponos::autocollect::Decision;
-    let (before, parcel) = (rec("reward_fly_before_1797812555238.jpg"), rec("reward_fly_parcel_1797812557010.jpg"));
+    let (before, parcel) = (rec("reward_fly_before.jpg"), rec("reward_fly_parcel.jpg"));
     let mut g = ChangeGate::default();
     assert!(g.check(0, &before).is_none());
     assert!(g.check(0, &parcel).is_none(), "в движении детектор не должен давать рамку");
     assert!(g.moving, "кадр должен быть помечен как «сцена движется»");
-    let Some(ocr) = engine() else { return };
+    let ocr = engine();
     let h = parcel.h.min(svinoponos::worker::MOTION_SCAN_H);
     let lines = ocr.read_reward_strip(&parcel.crop(0, 0, parcel.w, h)).unwrap();
     let rw = reward_lines(&lines);
@@ -225,7 +274,7 @@ fn parcel_while_flying_is_read_by_motion_scan() {
     }
 }
 
-// 21.12, 07:51:47: в полёте подобрана посылка #233, уведомление прочитано как «rePAHHa nOCI X1» уже в 45 ед. от неё —
+// В полёте подобрана посылка #233, уведомление прочитано как «rePAHHa nOCI X1» уже в 45 ед. от неё —
 // тогда посылку не узнали, и отметился ближайший обычный сундук #2006. Теперь это посылка, и только она.
 #[test]
 fn flying_parcel_is_not_taken_for_nearby_chest() {

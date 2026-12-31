@@ -358,15 +358,18 @@ pub fn find_root(files: &[PathBuf]) -> Option<(PathBuf, Vec<PathBuf>)> {
 /// Какие файлы из архива ставить: всё, кроме папок пользователя (`data/`, `profiles/`, `update/`)
 /// и файлов `*.old`.
 pub fn files_to_install(files: &[PathBuf]) -> Vec<PathBuf> {
-    files.iter()
-        .filter(|p| {
-            let first = p.components().next().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).unwrap_or_default();
-            let protected = p.components().count() > 1 && PROTECTED.contains(&first.as_str());
-            let old = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("old"));
-            !protected && !old
-        })
-        .cloned()
-        .collect()
+    files.iter().filter(|p| installable(p)).cloned().collect()
+}
+
+fn protected(rel: &Path) -> bool {
+    // Даже обычный файл с именем data заменил бы всю папку при переименовании.
+    rel.components().next().is_some_and(|first| {
+        PROTECTED.iter().any(|name| first.as_os_str().eq_ignore_ascii_case(name))
+    })
+}
+
+fn installable(rel: &Path) -> bool {
+    !protected(rel) && !rel.extension().is_some_and(|e| e.eq_ignore_ascii_case("old"))
 }
 
 // ------------------------------------------------------------ замена файлов
@@ -394,12 +397,6 @@ const STAGE_COPY: &str = "copying";
 const STAGE_SWAP: &str = "replacing";
 
 /// Записать файл и дождаться, пока он ляжет на диск (журнал должен пережить отключение питания).
-fn write_synced(path: &Path, text: &str) -> std::io::Result<()> {
-    let mut f = std::fs::File::create(path)?;
-    f.write_all(text.as_bytes())?;
-    f.sync_all()
-}
-
 fn write_journal(dst: &Path, stage: &str, files: &[PathBuf]) -> Result<(), String> {
     let upd = dst.join(UPDATE_DIR);
     std::fs::create_dir_all(&upd).map_err(|e| tf!("не создать папку {}: {e}", "cannot create folder {}: {e}", upd.display()))?;
@@ -408,7 +405,7 @@ fn write_journal(dst: &Path, stage: &str, files: &[PathBuf]) -> Result<(), Strin
         text.push_str(&format!("{}\n", f.display()));
     }
     let p = upd.join(JOURNAL);
-    write_synced(&p, &text).map_err(|e| tf!("не записать {}: {e}", "cannot write {}: {e}", p.display()))
+    crate::paths::write_atomic(&p, text.as_bytes()).map_err(|e| tf!("не записать {}: {e}", "cannot write {}: {e}", p.display()))
 }
 
 fn remove_journal(dst: &Path) {
@@ -443,6 +440,11 @@ pub fn install_with(src: &Path, dst: &Path, files: &[PathBuf], mut copy: impl Fn
     };
 
     // этап 1: копии рядом, старые файлы не трогаем
+    for rel in files {
+        if !installable(rel) || safe_rel_path(&rel.to_string_lossy()).as_ref() != Some(rel) || dst.join(rel).is_dir() {
+            return Err(tf!("Недопустимый путь обновления: {}", "Invalid update path: {}", rel.display()));
+        }
+    }
     write_journal(dst, STAGE_COPY, files)?;
     let mut stage1 = |rel: &Path, made_dirs: &mut Vec<PathBuf>, staged: &mut Vec<PathBuf>| -> Result<(), String> {
         let to = dst.join(rel);
@@ -534,7 +536,9 @@ pub fn recover(program_dir: &Path) -> Result<bool, String> {
     let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
     let stage = lines.next().unwrap_or("");
     // только безопасные относительные пути: журнал — тоже файл на диске
-    let files: Vec<PathBuf> = lines.filter_map(safe_rel_path).collect();
+    let files: Vec<PathBuf> = lines.filter_map(safe_rel_path)
+        .filter(|rel| installable(rel) && !program_dir.join(rel).is_dir())
+        .collect();
     let mut olds = vec![];
     for rel in &files {
         let to = program_dir.join(rel);
@@ -616,7 +620,7 @@ pub fn cleanup(program_dir: &Path) -> usize {
     let mut left = vec![];
     for p in olds {
         let ok_name = p.extension().is_some_and(|e| e == "old");
-        if !ok_name || !p.starts_with(program_dir) || !p.exists() {
+        if !ok_name || !p.strip_prefix(program_dir).is_ok_and(|rel| !protected(rel)) || !p.exists() {
             continue;
         }
         if std::fs::remove_file(&p).is_err() {
@@ -857,7 +861,7 @@ pub fn update_to(rel: &Release, program_dir: &Path, prog: &Progress, stage: &dyn
     stage(t!("Проверяю контрольную сумму…", "Fetching the checksum…"));
     let expected = parse_sha256_file(&download_small(&sha.url)?, &zip.name)?;
     stage(t!("Скачиваю…", "Downloading…"));
-    let zip_path = upd.join(format!("dl-{attempt}")).join(&zip.name);
+    let zip_path = upd.join(format!("dl-{attempt}")).join("release.zip");
     download(&zip.url, &zip_path, prog)?;
     let drop_zip = || { let _ = zip_path.parent().map(std::fs::remove_dir_all); };
     if let Some(e) = cancelled() {

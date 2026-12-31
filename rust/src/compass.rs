@@ -1,7 +1,10 @@
 //! Курс камеры по кольцу мини-карты: четыре значка сторон света стоят через 90° и поворачиваются вместе
 //! с камерой. Значки находятся надёжно (точность ~0,5°); какой из четырёх вариантов верный, решает
-//! непрерывность (ближайший к прошлому курсу) или сопоставление с картой (locator пробует все четыре).
+//! порядок букв, непрерывность курса или сопоставление с картой.
 //! Если значков не видно, мини-карты на экране нет (открыта карта или меню).
+
+mod cardinal;
+pub(crate) use cardinal::bearing;
 
 use std::sync::LazyLock;
 
@@ -170,9 +173,25 @@ mod tests {
     }
 
     #[test]
+    fn cardinal_letters_resolve_all_four_quadrants() {
+        let shot = crate::map_tests::screen();
+        let crop = shot.crop(98, 50, 282, 234);
+        let mut clear = 0;
+        for angle in (0..360).step_by(5) {
+            let g = rotated(&crop, 92., 92., angle as f32);
+            let phase = phase(&g, 92., 92., 1.);
+            if let Some(h) = bearing(&g, 92., 92., 1., phase) {
+                assert!(crate::navigation::shortest_turn(h as f64, 249.7 + angle as f64).abs() < 2., "{angle}: {h}");
+                clear += 1;
+            }
+        }
+        assert!(clear >= 68, "{clear} из 72");
+        assert!(bearing(&Gray::new(184,184),92.,92.,1.,(0.,1.)).is_none());
+    }
+
+    #[test]
     fn coarse_matches_full_scan() {
-        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let Ok(shot) = Frame::load(&root.join("../docs/test_screenshot.png")) else { return };
+        let shot = crate::map_tests::screen();
         let crop = shot.crop(98, 50, 282, 234);
         let mut frames = vec![Gray::from_frame(&crop)];
         for k in 0..360 {

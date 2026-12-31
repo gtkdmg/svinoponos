@@ -4,10 +4,7 @@
 //! компоненты (кнопки, карточки, чипы, плитки) ниже в этом файле. В коде окна — только смысловые токены и
 //! компоненты, без «голых» цветов и чисел.
 //!
-//! Язык оформления (макет 2026): тёмно-синий фон, скруглённые панели с тонкой рамкой, значки Phosphor.
-//! - розовый (action) — главное действие («Старт», «Взято»), выбранная вкладка и выбранный маршрут;
-//! - бирюзовый (select) — выбранный сегмент переключателя;
-//! - золото — цель, маршрут и коды сейфов; голубой — игрок;
+//! Ночной атлас. Графитовые поверхности, розовые акценты, значки Phosphor.
 //! - тон состояния (серый / зелёный / янтарный / красный) всегда дублируется словом или значком;
 //! - тип точки никогда не передаётся только цветом: рядом всегда значок или подпись.
 
@@ -23,30 +20,30 @@ pub mod icon {
 // ---------------------------------------------------------------- палитра
 pub mod palette {
     use egui::Color32;
-    // тёмно-синие поверхности, от фона окна к приподнятым элементам
-    pub const INK_975: Color32 = Color32::from_rgb(0x08, 0x0c, 0x16);
-    pub const INK_950: Color32 = Color32::from_rgb(0x0f, 0x13, 0x1f);
-    pub const INK_925: Color32 = Color32::from_rgb(0x12, 0x17, 0x24);
-    pub const INK_900: Color32 = Color32::from_rgb(0x17, 0x1d, 0x2c);
-    pub const INK_850: Color32 = Color32::from_rgb(0x1b, 0x23, 0x34);
-    pub const INK_800: Color32 = Color32::from_rgb(0x23, 0x2c, 0x40);
-    pub const INK_750: Color32 = Color32::from_rgb(0x2a, 0x33, 0x47);
-    pub const LINE_700: Color32 = Color32::from_rgb(0x21, 0x28, 0x38);
-    pub const LINE_600: Color32 = Color32::from_rgb(0x2d, 0x36, 0x48);
-    pub const GREY_400: Color32 = Color32::from_rgb(0x8b, 0x95, 0xa7);
-    pub const GREY_500: Color32 = Color32::from_rgb(0x74, 0x7e, 0x90);
-    pub const GREY_600: Color32 = Color32::from_rgb(0x56, 0x5f, 0x72);
-    pub const WHITE_50: Color32 = Color32::from_rgb(0xea, 0xee, 0xf5);
+    // графитовые поверхности, от фона окна к приподнятым элементам
+    pub const INK_975: Color32 = Color32::from_rgb(0x10, 0x10, 0x15);
+    pub const INK_950: Color32 = Color32::from_rgb(0x19, 0x18, 0x1f);
+    pub const INK_925: Color32 = Color32::from_rgb(0x19, 0x18, 0x1f);
+    pub const INK_900: Color32 = Color32::from_rgb(0x22, 0x21, 0x29);
+    pub const INK_850: Color32 = Color32::from_rgb(0x26, 0x25, 0x2f);
+    pub const INK_800: Color32 = Color32::from_rgb(0x30, 0x2e, 0x38);
+    pub const INK_750: Color32 = Color32::from_rgb(0x3a, 0x38, 0x43);
+    pub const LINE_700: Color32 = Color32::from_rgb(0x30, 0x2f, 0x39);
+    pub const LINE_600: Color32 = Color32::from_rgb(0x40, 0x3e, 0x49);
+    pub const GREY_400: Color32 = Color32::from_rgb(0xb5, 0xb0, 0xbf);
+    pub const GREY_500: Color32 = Color32::from_rgb(0x9d, 0x97, 0xaa);
+    pub const GREY_600: Color32 = Color32::from_rgb(0x79, 0x75, 0x86);
+    pub const WHITE_50: Color32 = Color32::from_rgb(0xf9, 0xf6, 0xfa);
     pub const WHITE: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
-    pub const PINK_500: Color32 = Color32::from_rgb(0xff, 0x47, 0x69);
-    pub const PINK_400: Color32 = Color32::from_rgb(0xff, 0x63, 0x82);
-    pub const PINK_300: Color32 = Color32::from_rgb(0xff, 0x8f, 0xa8);
-    pub const TEAL_600: Color32 = Color32::from_rgb(0x2b, 0x6f, 0x7e);
-    pub const TEAL_500: Color32 = Color32::from_rgb(0x34, 0x83, 0x94);
+    pub const PINK_500: Color32 = Color32::from_rgb(0xff, 0x89, 0xb1);
+    pub const PINK_400: Color32 = Color32::from_rgb(0xff, 0xa4, 0xc2);
+    pub const PINK_300: Color32 = Color32::from_rgb(0xff, 0x89, 0xb1);
+    pub const TEAL_600: Color32 = Color32::from_rgb(0x43, 0x2b, 0x39);
+    pub const TEAL_500: Color32 = Color32::from_rgb(0x55, 0x35, 0x47);
     pub const GOLD_300: Color32 = Color32::from_rgb(0xf2, 0xc1, 0x4e);
     pub const SKY_300: Color32 = Color32::from_rgb(0x7f, 0xc4, 0xea);
     pub const BLUE_400: Color32 = Color32::from_rgb(0x62, 0xa4, 0xf4);
-    pub const GREEN_400: Color32 = Color32::from_rgb(0x34, 0xd3, 0x99);
+    pub const GREEN_400: Color32 = Color32::from_rgb(0x7b, 0xe4, 0xbf);
     pub const AMBER_400: Color32 = Color32::from_rgb(0xf2, 0xa5, 0x41);
     pub const RED_400: Color32 = Color32::from_rgb(0xff, 0x5c, 0x7a);
     pub const VIOLET_300: Color32 = Color32::from_rgb(0xc6, 0x9c, 0xf0);
@@ -81,14 +78,14 @@ pub mod color {
     pub const ACTION: Color32 = PINK_500;
     pub const ACTION_HOVER: Color32 = PINK_400;
     /// текст на розовом
-    pub const ACTION_INK: Color32 = WHITE;
+    pub const ACTION_INK: Color32 = INK_975;
     /// розовый для текста на тёмном (контрастнее основного)
     pub const ACTION_TEXT: Color32 = PINK_300;
     /// выбранный сегмент
     pub const SELECT: Color32 = TEAL_600;
     pub const SELECT_HOVER: Color32 = TEAL_500;
-    pub const TARGET: Color32 = GOLD_300;
-    pub const PLAYER: Color32 = SKY_300;
+    pub const TARGET: Color32 = PINK_300;
+    pub const PLAYER: Color32 = PINK_300;
     pub const INFO: Color32 = BLUE_400;
     pub const OK: Color32 = GREEN_400;
     pub const WARN: Color32 = AMBER_400;
@@ -118,7 +115,7 @@ pub mod radius {
 
 /// Размеры строк и колонок.
 pub mod size {
-    pub const TOPBAR_H: f32 = 56.0;
+    pub const TOPBAR_H: f32 = 68.0;
     pub const LEFT_W: f32 = 276.0;
     pub const RIGHT_W: f32 = 336.0;
     pub const LEFT_W_MIN: f32 = 236.0;
@@ -149,11 +146,11 @@ pub mod font {
 /// Цвет группы точки (как DEFAULT_COLORS в Python; переопределяется во вкладке «Маркеры»).
 pub fn group_color(group: &str) -> Color32 {
     match group {
-        "chest" => Color32::from_rgb(0xe8, 0xc2, 0x6a),
-        "safe" => Color32::from_rgb(0xf2, 0x9a, 0x5c),
+        "chest" => Color32::from_rgb(0x87, 0xb9, 0xfa),
+        "safe" => Color32::from_rgb(0xbd, 0x98, 0xf8),
         "puzzle" => Color32::from_rgb(0x62, 0xcf, 0xe0),
         "combat" => Color32::from_rgb(0xf2, 0x77, 0x7a),
-        "mail" => Color32::from_rgb(0x8f, 0xa8, 0xff),
+        "mail" => Color32::from_rgb(0x75, 0xd9, 0xb7),
         "lore" => Color32::from_rgb(0xb9, 0x9c, 0xf0),
         _ => Color32::from_rgb(0x9a, 0xa3, 0xb2),
     }
@@ -203,9 +200,20 @@ pub fn tone_off() -> Tone {
     Tone { fg: color::TEXT_MUTED, fill: color::CONTROL, border: color::BORDER_STRONG }
 }
 
+/// Даже первая и последняя точки большого маршрута должны быть заметны.
+pub fn progress_percent(frac: f32) -> String {
+    if frac > 0. && frac < 0.01 {
+        "<1%".into()
+    } else if frac > 0.99 && frac < 1. {
+        ">99%".into()
+    } else {
+        format!("{:.0}%", frac * 100.)
+    }
+}
+
 /// Тон процента маршрута: чем больше собрано, тем «спокойнее» цвет.
 pub fn progress_color(frac: f32) -> Color32 {
-    if frac >= 0.999 {
+    if frac >= 1.0 {
         color::OK
     } else if frac >= 0.4 {
         color::INFO
@@ -362,6 +370,13 @@ pub fn dialog_frame() -> egui::Frame {
         .shadow(egui::Shadow { offset: [0, 8], blur: 28, spread: 0, color: Color32::from_black_alpha(140) })
 }
 
+/// Размер области egui запоминает с прошлого кадра. После короткого шага со
+/// спиннером снова даём результату всю высоту окна и свою позицию прокрутки.
+pub fn dialog_scroll(ui: &mut egui::Ui, step: impl egui::AsIdSalt, body: impl FnOnce(&mut egui::Ui)) {
+    ui.set_max_height(ui.ctx().content_rect().height() - 72.0);
+    egui::ScrollArea::vertical().id_salt(step).show(ui, body);
+}
+
 /// Уведомление внизу окна: приподнятая плашка с рамкой в тон сообщения.
 pub fn toast_frame(c: Color32) -> egui::Frame {
     egui::Frame::new()
@@ -431,16 +446,14 @@ pub fn fit_text(ui: &egui::Ui, text: &str, f: FontId, max: f32) -> String {
     if width(text) <= max {
         return text.to_string();
     }
-    let chars: Vec<char> = text.chars().collect();
-    let mut n = chars.len();
-    while n > 1 {
-        n -= 1;
-        let s: String = chars[..n].iter().collect::<String>() + "…";
-        if width(&s) <= max {
-            return s;
-        }
+    if text.is_empty() || width("…") > max {
+        return String::new();
     }
-    "…".into()
+    // Не раскладываем заново каждое сокращение длинной подсказки из трекера.
+    // Границы берём по символам, чтобы префикс всегда был корректным UTF-8.
+    let ends: Vec<_> = text.char_indices().map(|(i, _)| i).collect();
+    let n = ends[1..].partition_point(|&end| width(&format!("{}…", &text[..end])) <= max);
+    format!("{}…", &text[..ends[n]])
 }
 
 /// Уменьшить шрифт (не мельче `min`), чтобы текст поместился в ширину.
@@ -792,7 +805,7 @@ pub fn switch(ui: &mut egui::Ui, on: &mut bool, text: &str) -> Response {
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Сегментированный переключатель: равные доли ширины, выбранный сегмент залит бирюзовым.
+/// Сегментированный переключатель: равные доли ширины, выбранный сегмент подсвечен.
 /// `items` — (подпись, второе значение мелко, например число). Возвращает выбранный индекс, если щёлкнули.
 pub fn segmented(ui: &mut egui::Ui, items: &[(&str, Option<String>)], selected: usize, enabled: bool) -> Option<usize> {
     let w = ui.available_width();
@@ -819,7 +832,7 @@ pub fn segmented(ui: &mut egui::Ui, items: &[(&str, Option<String>)], selected: 
         if !sel && resp.hovered() && enabled {
             p.rect_filled(r, CornerRadius::same(radius::SM), color::SURFACE_HOVER);
         }
-        let ink = if !enabled { color::TEXT_DISABLED } else if sel { color::ACTION_INK } else { color::TEXT_MUTED };
+        let ink = if !enabled { color::TEXT_DISABLED } else if sel { color::ACTION_TEXT } else { color::TEXT_MUTED };
         let fnt = semibold(if two { font::SMALL } else { font::BODY - 0.5 });
         let text = fit_text(ui, label, fnt.clone(), r.width() - 10.0);
         if let Some(sub) = sub {
@@ -853,8 +866,8 @@ pub fn progress_bar(ui: &mut egui::Ui, frac: f32, fill: Color32, h: f32) {
 
 /// Карточка маршрута: название, «x of y left · z%», бейдж процента и полоска; выбранная — розовая рамка со свечением.
 pub fn route_card(ui: &mut egui::Ui, title: &str, sub: &str, frac: f32, selected: bool) -> Response {
+    let pct = progress_percent(frac);
     let frac = anim::value(ui.ctx(), ui.scope_id().with(("route", title)), frac, anim::SLOW);
-    let pct = format!("{:.0}%", frac * 100.0);
     let accent = if selected { color::ACTION } else { progress_color(frac) };
     let frame = egui::Frame::new()
         .fill(if selected { tint(color::ACTION, 0.10) } else { color::SURFACE_RAISED })

@@ -8,11 +8,24 @@ use std::sync::mpsc::{Receiver, channel};
 use egui::{Color32, Pos2, Rect, Sense, Shape, Stroke, Vec2, pos2, vec2};
 
 use super::anim;
+use super::markerstyle::{self, MarkerStyle};
 use super::theme::{self, color};
-use crate::maplayout::MapLayout;
 use crate::glossary;
+use crate::maplayout::MapLayout;
 use crate::markers::Marker;
 use crate::navigation::PlayerPose;
+
+mod sigils;
+
+/// Значок группы в списках и фильтрах; size — полная ширина в логических пикселях.
+pub fn paint_badge(p: &egui::Painter, center: Pos2, size: f32, group: &str) {
+    sigils::paint(p, center, size, group, None, 0., None);
+}
+
+/// Для карточки конкретной точки учитываем и подтип (посылка, магазин, праздничный сундук).
+pub fn paint_task_badge(p: &egui::Painter, center: Pos2, size: f32, type_id: i64) {
+    paint_badge(p, center, size, sigils::symbol(type_id, &glossary::group_of(type_id)));
+}
 
 /// Подложка грузится в половинном разрешении (3072×2048): чётко при обычном приближении и быстро.
 const TEX_DIV: usize = 2;
@@ -21,14 +34,27 @@ const MAX_TEX_SIDE: usize = 8192;
 /// сколько ближайших остановок маршрута рисуем ярко и с номерами
 pub const NEAR_STOPS: usize = 6;
 
+struct Tiles {
+    city: Option<(egui::ColorImage, MapLayout)>,
+    floors: Vec<egui::ColorImage>,
+}
+
 pub struct MapView {
     pub center: Pos2, // ед. карты
     pub zoom: f32,    // пикселей экрана на ед. карты
     fitted: bool,
+    last_target: Option<i64>,
+    had_pose: bool,
     /// плавный перелёт к точке или масштабу; перетаскивание и колесо его прерывают
     fly: Option<Fly>,
     tex: Option<egui::TextureHandle>,
-    loading: Option<Receiver<Option<(egui::ColorImage, MapLayout)>>>,
+    loading: Option<Receiver<Tiles>>,
+    pub shift: crate::sewer::Offset,
+    floors: Vec<egui::TextureHandle>,
+    /// Номер отображаемого этажа. 0 — город.
+    pub level: u8,
+    last_area: Vec2,
+    manual: bool,
     /// сетка тайлов подложки: размер карты берётся из неё (карта растёт с обновлениями игры)
     layout: MapLayout,
     hover: Option<i64>,
@@ -80,27 +106,59 @@ impl MapView {
     pub fn new(tiles: PathBuf) -> MapView {
         let layout = MapLayout::scan(&tiles).unwrap_or_else(crate::maplayout::current);
         let (tx, rx) = channel();
+        let shift = crate::sewer::Offset::read(&tiles);
         std::thread::spawn(move || {
-            let _ = tx.send(load_tiles(tiles));
+            let city = load_tiles(tiles);
+            let floors = crate::sewer::FLOORS.iter().map(|floor| {
+                let src = floor.image();
+                let img = image::imageops::resize(&src, src.width()/2, src.height()/2, image::imageops::FilterType::Triangle);
+                egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw())
+            }).collect();
+            let _ = tx.send(Tiles { city, floors });
         });
-        MapView { center: pos2(layout.width() as f32 / 2.0, layout.height() as f32 / 2.0), zoom: 0.2, fitted: false, fly: None, tex: None, loading: Some(rx),
-                  layout, hover: None, bounds: None, reserved: Vec::new() }
+        MapView {
+            center: pos2(layout.width() as f32 / 2.0, layout.height() as f32 / 2.0),
+            zoom: 0.2,
+            fitted: false,
+            fly: None,
+            tex: None,
+            shift,
+            floors: Vec::new(),
+            level: 0,
+            last_area: Vec2::ZERO,
+            manual: false,
+            loading: Some(rx),
+            last_target: None,
+            had_pose: false,
+            layout,
+            hover: None,
+            bounds: None,
+            reserved: Vec::new(),
+        }
     }
 
     /// Принять загруженную подложку (вызывать каждый кадр, даже если карта не на экране).
     pub fn poll(&mut self, ctx: &egui::Context) {
         if let Some(rx) = &self.loading {
-            if let Ok(img) = rx.try_recv() {
-                if let Some((_, l)) = &img {
-                    self.layout = *l;
+            match rx.try_recv() {
+                Ok(Tiles { city: img, floors }) => {
+                    self.floors = floors.into_iter().enumerate().map(|(i, image)| {
+                        ctx.load_texture(&crate::sewer::FLOORS[i].slug, image, egui::TextureOptions::LINEAR)
+                    }).collect();
+                    if let Some((_, l)) = &img {
+                        self.layout = *l;
+                    }
+                    self.tex = img.map(|(i, _)| {
+                        ctx.load_texture(
+                            "map",
+                            i,
+                            egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR },
+                        )
+                    });
+                    self.loading = None;
                 }
-                self.tex = img.map(|(i, _)| ctx.load_texture("map", i, egui::TextureOptions {
-                    mipmap_mode: Some(egui::TextureFilter::Linear),
-                    ..egui::TextureOptions::LINEAR
-                }));
-                self.loading = None;
-            } else {
-                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.loading = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(100)),
             }
         }
     }
@@ -110,8 +168,29 @@ impl MapView {
         vec2(self.layout.width() as f32, self.layout.height() as f32)
     }
 
-    pub fn texture_id(&self) -> Option<egui::TextureId> {
-        self.tex.as_ref().map(|t| t.id())
+    pub fn texture(&self, floor: Option<usize>) -> Option<(egui::TextureId, Rect)> {
+        if let Some(i) = floor {
+            let tex = self.floors.get(i)?;
+            let [l,t,r,b] = self.shift.bounds(i);
+            return Some((tex.id(), Rect::from_min_max(pos2(l as f32,t as f32),pos2(r as f32,b as f32))));
+        }
+        Some((self.tex.as_ref()?.id(), Rect::from_min_size(Pos2::ZERO, self.size())))
+    }
+
+    pub fn marker_floor(&self, m: &Marker, level: u8) -> Option<usize> {
+        self.shift.floor(m).or_else(|| {
+            if m.layer != "sewer" {return None;}
+            crate::sewer::FLOORS.iter().enumerate().position(|(i, floor)| {
+                let [l,t,r,b] = self.shift.bounds(i);
+                floor.level == level.max(1) && (l..=r).contains(&m.x) && (t..=b).contains(&m.y)
+            })
+        })
+    }
+
+    pub fn reset_framing(&mut self) {
+        self.fly = None;
+        self.manual = false;
+        self.fitted = false;
     }
 
     /// Подложка ещё грузится
@@ -129,11 +208,13 @@ impl MapView {
 
     /// Масштаб кнопками «+ / −» (вокруг центра).
     pub fn zoom_by(&mut self, k: f32) {
+        self.manual = true;
         let (center, zoom) = self.goal();
         self.fly_to(center, (zoom * k).clamp(0.02, 6.0));
     }
 
     pub fn focus(&mut self, x: f64, y: f64, min_zoom: f32) {
+        self.manual = true;
         let zoom = self.goal().1.max(min_zoom);
         self.fly_to(pos2(x as f32, y as f32), zoom);
     }
@@ -175,19 +256,74 @@ impl MapView {
         self.center + (p - rect.center()) / self.zoom
     }
 
+    /// При первом открытии показываем окрестности цели. Когда придёт позиция,
+    /// вмещаем обоих. Последующие измерения не мешают ручному перемещению карты.
+    fn frame_route(&mut self, rect: Rect, scene: &Scene) {
+        if rect.width() <= 10. || rect.height() <= 10. {
+            return;
+        }
+        let id = scene.target.map(|m| m.id);
+        let acquiring_target = id.is_some() && self.last_target.is_none();
+        let changed = id != self.last_target || (scene.pose.is_some() && !self.had_pose);
+        self.last_target = id;
+        self.had_pose = scene.pose.is_some();
+        let smaller = rect.width() < self.last_area.x || rect.height() < self.last_area.y;
+        self.last_area = rect.size();
+        if self.fitted && !changed && (!smaller || self.manual) {
+            return;
+        }
+        self.manual = false;
+        let player = scene.pose.map(|p| pos2(p.x as f32, p.y as f32));
+        let target = scene.target.map(|m| pos2(m.x as f32, m.y as f32));
+        if let Some(anchor) = target.or(player) {
+            let here = player.unwrap_or(anchor);
+            let center = anchor + (here - anchor) * 0.5;
+            // Рамка вокруг цели не должна оказываться под выбором слоя или под кнопками.
+            let span = (rect.size() * 0.72).min((rect.size() - vec2(156., 166.)).max(Vec2::splat(48.)));
+            let delta = (anchor - here).abs();
+            let limit = (span.x / delta.x.max(1.)).min(span.y / delta.y.max(1.));
+            let mut distances: Vec<_> = scene
+                .markers
+                .iter()
+                .map(|m| {
+                    let d = (pos2(m.x as f32, m.y as f32) - center).abs();
+                    (d.x / rect.width()).max(d.y / rect.height())
+                })
+                .collect();
+            // Сколько точек реально видно в прямоугольном окне, а не в окружности.
+            let count = ((rect.area() / 22_000.).round() as usize).clamp(10, 28);
+            let local = if distances.len() > count {
+                let (_, edge, _) = distances.select_nth_unstable_by(count, f32::total_cmp);
+                (0.5 / (*edge).max(0.01)).clamp(0.33, 1.45)
+            } else {
+                0.78
+            };
+            if self.fitted {
+                let safe = Rect::from_center_size(rect.center(), span);
+                if acquiring_target || ![anchor, here].iter().all(|q| safe.contains(self.to_screen(rect, q.x, q.y))) {
+                    self.fly_to(center, self.goal().1.max(local).min(limit));
+                }
+            } else {
+                self.center = center;
+                self.zoom = local.min(limit);
+            }
+        } else if !self.fitted {
+            self.fit(rect);
+        }
+        self.fitted = true;
+    }
+
     pub fn show(&mut self, ui: &mut egui::Ui, scene: &Scene) -> MapOutput {
         let mut out = MapOutput::default();
         self.poll(ui.ctx());
         let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
-        if !self.fitted && rect.width() > 10.0 {
-            self.fit(rect);
-            self.fitted = true;
-        }
+        self.frame_route(rect, scene);
         if self.step(ui.input(|i| i.time)) {
             ui.ctx().request_repaint();
         }
         // управление
         if resp.dragged() {
+            self.manual = true;
             self.fly = None;
             self.center -= resp.drag_delta() / self.zoom;
         }
@@ -196,6 +332,7 @@ impl MapView {
             if scroll != 0.0 {
                 self.fly = None;
                 if let Some(p) = pointer {
+                    self.manual = true;
                     let before = self.to_map(rect, p);
                     let min_zoom = (rect.width() / self.size().x).min(rect.height() / self.size().y) * 0.5;
                     self.zoom = (self.zoom * (scroll * 0.0025).exp()).clamp(min_zoom, 6.0);
@@ -209,109 +346,186 @@ impl MapView {
         if let Some(tex) = &self.tex {
             let a = self.to_screen(rect, 0.0, 0.0);
             let b = self.to_screen(rect, self.size().x, self.size().y);
-            painter.image(tex.id(), Rect::from_min_max(a, b), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            let uv = Rect::from_min_max(pos2(0., 0.), pos2(1., 1.));
+            let city_tint = if self.level == 0 { Color32::from_rgb(213, 202, 222) } else { Color32::from_rgb(53, 47, 66) };
+            painter.image(tex.id(), Rect::from_min_max(a, b), uv, city_tint);
+            if self.level > 0 {
+                for (i,floor) in crate::sewer::FLOORS.iter().enumerate() {
+                    if floor.level != self.level {continue;}
+                    if let Some((id, bounds)) = self.texture(Some(i)) {
+                        let a = self.to_screen(rect, bounds.left(), bounds.top());
+                        let b = self.to_screen(rect, bounds.right(), bounds.bottom());
+                        let area = Rect::from_min_max(a,b);
+                        if area.intersects(rect) {
+                            painter.image(id, area, uv, Color32::WHITE);
+                        }
+                    }
+                }
+            }
+            painter.rect_filled(rect, 0., Color32::from_rgba_unmultiplied(27, 19, 44, 100));
         } else {
-            painter.text(rect.center(), egui::Align2::CENTER_CENTER, if self.loading.is_some() { crate::t!("Загружаю карту…", "Loading the map…") } else { crate::t!("Нет тайлов карты", "No map tiles") },
-                         theme::regular(theme::font::BODY), color::TEXT_MUTED);
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                if self.loading.is_some() {
+                    crate::t!("Загружаю карту…", "Loading the map…")
+                } else {
+                    crate::t!("Нет тайлов карты", "No map tiles")
+                },
+                theme::regular(theme::font::BODY),
+                color::TEXT_MUTED,
+            );
         }
 
         let s = self.zoom;
-        let r = (4.0 * s.powf(0.25) * 1.9).clamp(3.2, 7.0);
-        let view = rect.expand(20.0);
-        // маршрут: бледная линия через весь план и яркая — через ближайшие остановки
-        let mut pts: Vec<Pos2> = scene.route.iter().map(|m| self.to_screen(rect, m.x as f32, m.y as f32)).collect();
-        if let Some(p) = scene.pose {
-            pts.insert(0, self.to_screen(rect, p.x as f32, p.y as f32));
+        let screen = |m: &Marker| self.to_screen(rect, m.x as f32, m.y as f32);
+        let view = rect.expand(38.);
+        let player = scene.pose.map(|p| self.to_screen(rect, p.x as f32, p.y as f32));
+        let target = scene.target.map(screen);
+        let near: Vec<_> = scene.target.into_iter().chain(scene.route.iter().filter(|m| Some(m.id) != self.last_target)).take(NEAR_STOPS).collect();
+        let near_pts: Vec<_> = near.iter().map(|m| screen(m)).collect();
+        if scene.route.len() > NEAR_STOPS {
+            let pts: Vec<Pos2> = scene.route.iter().map(screen).collect();
+            painter.add(Shape::line(pts, Stroke::new(1.3, color::TARGET.gamma_multiply(0.24))));
         }
-        if pts.len() > 2 {
-            painter.add(Shape::line(pts.clone(), Stroke::new(1.4, color::TARGET.gamma_multiply(0.25))));
-        }
-        let near: Vec<Pos2> = pts.iter().take(NEAR_STOPS + 1).copied().collect();
-        if near.len() >= 2 {
-            painter.add(Shape::line(near.clone(), Stroke::new(2.6, color::TARGET)));
-        }
-
-        // точки
-        let mut hover: Option<(f32, i64)> = None;
-        let pointer = resp.hover_pos().filter(|p| !self.reserved.iter().any(|r| r.contains(*p)));
-        for m in scene.markers {
-            let q = self.to_screen(rect, m.x as f32, m.y as f32);
-            if !view.contains(q) {
+        // Сначала прокладываем маршрут под значками. Непрерывный участок — до цели.
+        for pair in near_pts.windows(2) {
+            let seg = [pair[0], pair[1]];
+            if !view.intersects(Rect::from_two_pos(seg[0], seg[1])) || seg[0].distance(seg[1]) < 1. {
                 continue;
             }
-            let st = scene.state.get(&m.id).map(String::as_str).unwrap_or("remaining");
-            let group = glossary::group_of(m.type_id);
-            let base = scene.style.color(&group);
-            let hot = self.hover == Some(m.id);
-            // взятые и спорные гаснут к серому, но остаются непрозрачными (gamma_multiply съедал и альфу)
-            let dim = super::markerstyle::dim_for(st, m.status == "disputed");
-            let fade = |c: Color32| super::markerstyle::dim(c, dim);
-            let shrink = if st == "collected" { 0.85 } else { 1.0 };
-            let rr;
-            if scene.style.icons {
-                // значок: отложенные и «на проверке» — цветная обводка
-                let d = super::markerstyle::icon_px(scene.style.size, s * 4.0) * shrink * if hot { 1.25 } else { 1.0 };
-                let ring = match st {
-                    "postponed" => Some(color::WARN),
-                    "review" => Some(color::REVIEW),
-                    _ => None,
-                };
-                super::markerstyle::draw_icon_dim(&painter, q, d, m.type_id, base, ring, dim);
-                rr = d / 2.0;
-            } else {
-                let c = match st {
-                    "postponed" => color::WARN,
-                    "review" => color::REVIEW,
-                    _ => base,
-                };
-                rr = r * scene.style.size * shrink * if hot { 1.35 } else { 1.0 };
-                let edge = Stroke::new(1.2, Color32::from_rgb(0x07, 0x08, 0x0a));
-                if m.layer == "sewer" {
-                    let rc = Rect::from_center_size(q, Vec2::splat(rr * 2.0));
-                    painter.rect_filled(rc, 2.0, fade(c));
-                    painter.rect_stroke(rc, 2.0, edge, egui::StrokeKind::Outside);
-                } else {
-                    painter.circle(q, rr, fade(c), edge);
-                }
-            }
-            if scene.show_codes && st != "collected" && s > 0.35 {
-                if let Some(code) = &m.code {
-                    painter.text(q + vec2(rr + 2.0, -rr), egui::Align2::LEFT_BOTTOM, code, theme::semibold(11.0), color::TARGET);
-                }
-            }
+            painter.line_segment(seg, Stroke::new(5., Color32::from_black_alpha(126)));
+            painter.add(Shape::dashed_line(&seg, Stroke::new(2.4, Color32::from_rgb(255, 229, 241)), 4., 6.));
+        }
+        if let (Some(a), Some(b)) = (player, target) {
+            painter.line_segment([a, b], Stroke::new(6., Color32::from_black_alpha(140)));
+            painter.line_segment([a, b], Stroke::new(3.8, color::TARGET));
+        }
+        let pointer = resp.hover_pos().filter(|p| !self.reserved.iter().any(|r| r.contains(*p)));
+        let mut hover: Option<(f32, i64)> = None;
+        let mut occupied = self.reserved.clone();
+        let mut dots = Vec::new();
+        let mut icons = Vec::new();
+        let circle = (7.6 * s.powf(0.25)).clamp(3.2, 7.) * scene.style.size;
+        let size = (markerstyle::icon_px(scene.style.size, s * 4.) * 1.33).clamp(15., 46.);
+        let active_size = if scene.style.icons { size + 10. } else { circle * 2. + 5. };
+        let mut visible: Vec<_> =
+            scene.markers.iter().filter(|m| Some(m.id) != self.last_target).map(|m| (m, screen(m))).filter(|(_, q)| view.contains(*q)).collect();
+        // На обзорном масштабе второстепенные точки сохраняем кликабельными,
+        // но не закрываем ими остановки, игрока и соседние значки.
+        let sparse = visible.len() as f32 * size * size < rect.area() * 0.43;
+        if let Some(q) = player {
+            occupied.push(Rect::from_center_size(q, Vec2::splat(28.)));
+        }
+        if let Some(q) = target {
+            occupied.push(Rect::from_center_size(q, Vec2::splat(active_size + 9.)));
+        }
+        visible.sort_by_cached_key(|(m, _)| {
+            (
+                self.hover != Some(m.id),
+                near.iter().position(|v| v.id == m.id).unwrap_or(NEAR_STOPS),
+                scene.state.get(&m.id).is_some_and(|st| st == "collected"),
+                m.id,
+            )
+        });
+        let mut hit = |q: Pos2, radius: f32, id: i64| {
             if let Some(p) = pointer {
                 let d = p.distance(q);
-                if d <= rr + 4.0 && hover.is_none_or(|h| d < h.0) {
-                    hover = Some((d, m.id));
+                if d <= radius + 3. && hover.is_none_or(|h| d < h.0) {
+                    hover = Some((d, id));
+                }
+            }
+        };
+        for (m, q) in visible {
+            let hot = self.hover == Some(m.id);
+            let state = scene.state.get(&m.id).map(String::as_str).unwrap_or("remaining");
+            let collected = state == "collected";
+            let d = size
+                * if collected {
+                    0.68
+                } else if hot {
+                    1.14
+                } else {
+                    1.
+                };
+            let area = Rect::from_center_size(q, Vec2::splat(d * 0.80));
+            let badge = scene.style.icons
+                && (hot || ((sparse || near.iter().any(|v| v.id == m.id)) && !occupied.iter().any(|other| area.intersects(*other))));
+            if badge {
+                occupied.push(area);
+                icons.push((m, q, d, state));
+                hit(q, d * 0.5, m.id);
+            } else {
+                let r = if scene.style.icons {
+                    (d * 0.14).clamp(2.2, 5.)
+                } else {
+                    circle
+                        * if hot {
+                            1.35
+                        } else if collected {
+                            0.85
+                        } else {
+                            1.
+                        }
+                };
+                dots.push((m, q, r, state));
+                hit(q, r, m.id);
+            }
+        }
+        for (m, q, r, state) in dots {
+            paint_dot(&painter, q, r, m, scene.style, state);
+            if scene.show_codes && state != "collected" && s > 0.35 {
+                paint_code(&painter, m, q, r);
+            }
+        }
+        for (m, q, d, state) in icons.into_iter().rev() {
+            paint_symbol(&painter, q, d, m, scene.style, state, false);
+            if scene.show_codes && state != "collected" && s > 0.35 {
+                paint_code(&painter, m, q, d * 0.5);
+            }
+        }
+        // Номера не заслоняют символы на мелком масштабе.
+        for (k, q) in near_pts.iter().enumerate() {
+            if !view.contains(*q) || (k == 0 && target.is_some()) {
+                continue;
+            }
+            let delta = if scene.style.icons { size * 0.38 } else { circle + 5. };
+            let c = *q + vec2(delta, delta);
+            let tag = Rect::from_center_size(c, Vec2::splat(16.));
+            if target.is_some_and(|t| t.distance(c) < active_size * 0.5 + 17.)
+                || player.is_some_and(|t| t.distance(c) < 24.)
+                || self.reserved.iter().any(|r| r.intersects(tag))
+                || occupied.iter().any(|r| !r.contains(*q) && r.intersects(tag))
+            {
+                continue;
+            }
+            painter.circle(c, 7.8, color::TARGET, Stroke::new(1.2, Color32::from_black_alpha(205)));
+            painter.text(c, egui::Align2::CENTER_CENTER, (k + 1).to_string(), theme::semibold(11.0), color::ACTION_INK);
+            occupied.push(tag);
+        }
+        if let (Some(m), Some(q)) = (scene.target, target) {
+            let radius = active_size * 0.5;
+            hit(q, radius + 3., m.id);
+            if view.contains(q) {
+                painter.circle_filled(q, radius + 10., color::TARGET.gamma_multiply(0.23));
+                painter.circle(q, radius + 3., Color32::from_rgba_unmultiplied(26, 14, 32, 194), Stroke::new(2.2, color::TARGET));
+                if scene.style.icons {
+                    let state = scene.state.get(&m.id).map(String::as_str).unwrap_or("remaining");
+                    paint_symbol(&painter, q, active_size, m, scene.style, state, true);
+                } else {
+                    painter.circle_filled(q, radius - 1., scene.style.color(&glossary::group_of(m.type_id)));
+                }
+                if scene.show_codes {
+                    paint_code(&painter, m, q, radius + 3.);
+                }
+                if let Some(p) = scene.pose {
+                    let text = crate::tf!("{:.0} ед.", "{:.0} units", m.dist2d(p.x, p.y));
+                    distance_tag(&painter, rect, &occupied, q, radius, text);
                 }
             }
         }
-        // номера ближайших остановок
-        let first = usize::from(scene.pose.is_some());
-        for (k, q) in near.iter().enumerate().skip(first) {
-            let c = *q + vec2(11.0, 11.0);
-            painter.circle(c, 7.5, color::TARGET, Stroke::new(1.2, Color32::from_black_alpha(200)));
-            painter.text(c, egui::Align2::CENTER_CENTER, (k + 1 - first).to_string(), theme::semibold(11.0), Color32::from_rgb(0x14, 0x17, 0x1d));
-        }
-        // цель и линия к ней
-        if let Some(t) = scene.target {
-            let q = self.to_screen(rect, t.x as f32, t.y as f32);
-            if let Some(p) = scene.pose {
-                let a = self.to_screen(rect, p.x as f32, p.y as f32);
-                painter.add(Shape::dashed_line(&[a, q], Stroke::new(2.4, color::TARGET), 8.0, 6.0));
-            }
-            painter.circle_stroke(q, r * 2.6, Stroke::new(2.5, color::TARGET));
-        }
-        // игрок
-        if let Some(p) = scene.pose {
-            let q = self.to_screen(rect, p.x as f32, p.y as f32);
-            if let Some(h) = p.heading {
-                let (sn, cs) = (h as f32).to_radians().sin_cos();
-                let rot = |dx: f32, dy: f32| q + vec2(dx * cs - dy * sn, dx * sn + dy * cs);
-                painter.add(Shape::convex_polygon(vec![rot(0.0, -20.0), rot(7.0, -8.0), rot(-7.0, -8.0)], color::PLAYER,
-                                                  Stroke::new(1.5, Color32::from_black_alpha(200))));
-            }
-            painter.circle(q, 7.0, color::PLAYER, Stroke::new(1.5, Color32::from_black_alpha(200)));
+        if let (Some(p), Some(q)) = (scene.pose, player) {
+            paint_player(&painter, q, p.heading);
         }
 
         self.hover = hover.map(|h| h.1);
@@ -320,7 +534,7 @@ impl MapView {
             if let Some(m) = scene.markers.iter().find(|m| m.id == id) {
                 let st = scene.state.get(&m.id).map(String::as_str).unwrap_or("remaining");
                 let resp = resp.clone();
-                resp.on_hover_ui_at_pointer(|ui| marker_tooltip(ui, m, st));
+                resp.on_hover_ui_at_pointer(|ui| marker_tooltip(ui, m, st, scene.show_codes));
             }
             if ui.input(|i| i.pointer.primary_clicked()) {
                 out.clicked = Some(id);
@@ -328,6 +542,87 @@ impl MapView {
         }
         out
     }
+}
+
+fn state_accent(state: &str) -> Option<Color32> {
+    match state {
+        "postponed" => Some(color::WARN),
+        "review" => Some(color::REVIEW),
+        _ => None,
+    }
+}
+
+pub(super) fn paint_dot(painter: &egui::Painter, q: Pos2, r: f32, m: &Marker, style: &MarkerStyle, state: &str) {
+    let base = state_accent(state).unwrap_or_else(|| style.color(&glossary::group_of(m.type_id)));
+    let c = markerstyle::dim(base, markerstyle::dim_for(state, m.status == "disputed"));
+    let edge = Stroke::new(1.2, Color32::from_black_alpha(208));
+    if m.layer == "sewer" {
+        let rc = Rect::from_center_size(q, Vec2::splat(r * 2.));
+        painter.rect(rc, 1.5, c, edge, egui::StrokeKind::Outside);
+    } else {
+        painter.circle(q, r, c, edge);
+    }
+}
+
+pub(super) fn paint_symbol(p: &egui::Painter, c: Pos2, d: f32, m: &Marker, style: &MarkerStyle, state: &str, active: bool) {
+    if state == "collected" && !active {
+        let mint = Color32::from_rgb(181, 230, 213);
+        p.circle(c, d * 0.48, Color32::from_rgb(25, 37, 42), Stroke::new(1., mint));
+        p.add(Shape::line(vec![c + vec2(-0.23, -0.01) * d, c + vec2(-0.05, 0.16) * d, c + vec2(0.23, -0.16) * d], Stroke::new(1.8, mint)));
+        return;
+    }
+    let group = glossary::group_of(m.type_id);
+    let custom = style.is_custom(&group).then(|| style.color(&group));
+    let ring = state_accent(state).or(active.then_some(color::TARGET));
+    sigils::paint(p, c, d, sigils::symbol(m.type_id, &group), custom, markerstyle::dim_for(state, m.status == "disputed"), ring);
+}
+
+fn paint_code(p: &egui::Painter, m: &Marker, q: Pos2, r: f32) {
+    if let Some(code) = &m.code {
+        let g = p.layout_no_wrap(code.clone(), theme::semibold(11.), color::TEXT);
+        let label = Rect::from_min_size(q + vec2(r + 3., -r - g.size().y), g.size());
+        p.rect_filled(label.expand(2.), 4., color::HEADER);
+        p.galley(label.min, g, color::TEXT);
+    }
+}
+
+fn distance_tag(p: &egui::Painter, view: Rect, occupied: &[Rect], q: Pos2, radius: f32, text: String) {
+    let g = p.layout_no_wrap(text, theme::semibold(12.), color::TEXT);
+    let size = g.size() + vec2(16., 8.);
+    let offset = size * 0.5 + Vec2::splat(radius + 12.);
+    let choices = [vec2(0., -offset.y), vec2(0., offset.y), vec2(offset.x, 0.), vec2(-offset.x, 0.)];
+    let label = choices
+        .into_iter()
+        .map(|v| Rect::from_center_size(q + v, size))
+        .find(|r| view.contains_rect(*r) && !occupied.iter().any(|other| r.intersects(*other)));
+    if let Some(r) = label {
+        p.rect(r, 7., Color32::from_rgb(27, 20, 32), Stroke::new(1., color::TARGET.gamma_multiply(0.60)), egui::StrokeKind::Inside);
+        p.galley(r.min + vec2(8., 4.), g, color::TEXT);
+    }
+}
+
+fn paint_player(p: &egui::Painter, q: Pos2, heading: Option<f64>) {
+    let Some(h) = heading else {
+        p.circle(q, 7., color::PLAYER, Stroke::new(2., Color32::WHITE));
+        return;
+    };
+    let (sn, cs) = (h as f32).to_radians().sin_cos();
+    let rot = |x: f32, y: f32| q + vec2(x * cs - y * sn, x * sn + y * cs);
+    let mut cone = egui::Mesh::default();
+    cone.colored_vertex(q, color::PLAYER.gamma_multiply(0.48));
+    cone.colored_vertex(rot(-43., -84.), Color32::TRANSPARENT);
+    cone.colored_vertex(rot(43., -84.), Color32::TRANSPARENT);
+    cone.add_triangle(0, 1, 2);
+    p.add(Shape::mesh(cone));
+    let a = rot(0., -15.);
+    let b = rot(13., 13.);
+    let c = rot(0., 7.);
+    let d = rot(-13., 13.);
+    p.add(Shape::closed_line(vec![a, b, c, d], Stroke::new(4.5, Color32::from_black_alpha(110))));
+    p.add(Shape::convex_polygon(vec![a, b, c], color::PLAYER, Stroke::NONE));
+    p.add(Shape::convex_polygon(vec![a, c, d], color::PLAYER, Stroke::NONE));
+    p.line_segment([a, c], Stroke::new(1.4, color::PLAYER));
+    p.add(Shape::closed_line(vec![a, b, c, d], Stroke::new(2., Color32::WHITE)));
 }
 
 /// Точка в заданном состоянии — образец для вкладки «Маркеры» (те же цвета, кольца и приглушение, что на карте).
@@ -341,23 +636,31 @@ pub fn paint_marker(p: &egui::Painter, c: Pos2, type_id: i64, group: &str, state
     };
     let base = style.color(group);
     if style.icons {
-        super::markerstyle::draw_icon_dim(p, c, super::markerstyle::icon_px(style.size, 1.0) * shrink, type_id, base, accent, dim);
+        let custom = style.is_custom(group).then_some(base);
+        sigils::paint(p, c, markerstyle::icon_px(style.size, 1.) * shrink, sigils::symbol(type_id, group), custom, dim, accent);
     } else {
-        p.circle(c, 7.0 * style.size * shrink, super::markerstyle::dim(accent.unwrap_or(base), dim), Stroke::new(1.2, Color32::from_rgb(0x07, 0x08, 0x0a)));
+        p.circle(
+            c,
+            7.0 * style.size * shrink,
+            super::markerstyle::dim(accent.unwrap_or(base), dim),
+            Stroke::new(1.2, Color32::from_rgb(0x07, 0x08, 0x0a)),
+        );
     }
 }
 
-pub fn marker_tooltip(ui: &mut egui::Ui, m: &Marker, state: &str) {
-    let group = glossary::group_of(m.type_id);
+pub fn marker_tooltip(ui: &mut egui::Ui, m: &Marker, state: &str, show_codes: bool) {
+    // Одинаковые правила в карточке, на стрелке и здесь: код может быть частью исходной подсказки.
+    let info = super::overlay::ArrowInfo::for_marker(m, show_codes);
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(theme::group_glyph(&group)).color(theme::group_color(&group)));
-        ui.label(egui::RichText::new(format!("#{}  {}", m.id, glossary::type_name(&m.type_en, &m.type_ru))).font(theme::semibold(theme::font::BODY)));
+        let (slot, _) = ui.allocate_exact_size(Vec2::splat(23.), Sense::hover());
+        paint_task_badge(ui.painter(), slot.center(), 22., m.type_id);
+        ui.label(egui::RichText::new(format!("{}  {}", info.number, info.title)).font(theme::semibold(theme::font::BODY)));
     });
-    ui.label(theme::muted(format!("{} · {} · {}", glossary::district_name(&m.district), m.layer_name(), crate::profile::status_name(state))));
-    if let Some(c) = &m.code {
-        ui.label(egui::RichText::new(crate::tf!("Код: {c}", "Code: {c}")).color(color::TARGET));
+    ui.label(theme::muted(format!("{} · {}", info.area, crate::profile::status_name(state))));
+    if !info.code.is_empty() {
+        ui.label(egui::RichText::new(crate::tf!("Код: {}", "Code: {}", info.code)).color(color::TARGET));
     }
-    if !m.hint.is_empty() {
+    if !info.hint.is_empty() {
         ui.add(egui::Label::new(theme::muted(&m.hint)).wrap());
     }
 }
@@ -368,8 +671,49 @@ mod tests {
 
     fn view() -> MapView {
         let (_, rx) = channel();
-        MapView { center: pos2(0.0, 0.0), zoom: 0.5, fitted: true, fly: None, tex: None, loading: Some(rx), layout: crate::maplayout::current(),
-                  hover: None, bounds: None, reserved: Vec::new() }
+        MapView {
+            center: pos2(0.0, 0.0),
+            zoom: 0.5,
+            fitted: true,
+            fly: None,
+            tex: None,
+            shift: crate::sewer::Offset::default(),
+            floors: Vec::new(),
+            level: 0,
+            last_area: Vec2::ZERO,
+            manual: false,
+            loading: Some(rx),
+            layout: crate::maplayout::current(),
+            last_target: None,
+            had_pose: false,
+            hover: None,
+            bounds: None,
+            reserved: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn first_view_fits_target_and_player_without_overriding_a_manual_pan() {
+        let mut map = view();
+        map.fitted = false;
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(420., 300.));
+        let markers = [Marker::simple(7, 2600., 1850., 2, "surface", "verified", "Felix")];
+        let style = MarkerStyle::from_config(&serde_json::Value::Null);
+        let pose = PlayerPose::at(1600., 1450.);
+        let mut scene =
+            Scene { markers: &markers, state: &HashMap::new(), route: &[], target: markers.first(), pose: None, show_codes: true, style: &style };
+        map.frame_route(rect, &scene);
+        assert_eq!(map.center, pos2(2600., 1850.));
+        scene.pose = Some(&pose);
+        map.frame_route(rect, &scene);
+        map.step(1.);
+        map.step(2.);
+        assert!(rect.contains(map.to_screen(rect, 1600., 1450.)));
+        assert!(rect.contains(map.to_screen(rect, 2600., 1850.)));
+        map.center = pos2(3700., 2700.);
+        map.frame_route(rect, &scene);
+        assert_eq!(map.center, pos2(3700., 2700.));
+        assert!(map.fly.is_none());
     }
 
     #[test]

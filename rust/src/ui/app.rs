@@ -1,5 +1,4 @@
-//! Главное окно: верхняя панель (профиль, вкладки, состояние, «Старт»), слева маршруты и фильтры,
-//! в центре карта, справа цель и очередь. Логика — как в Python-версии (main_window.py).
+//! Ночной атлас. Общее состояние окна, навигация и обмен данными с игрой.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -31,6 +30,10 @@ use crate::i18n::{self, tr};
 use crate::{t, tf};
 use crate::worker::{Event, Worker};
 
+mod atlas;
+#[cfg(test)]
+mod atlas_checks;
+mod settings;
 mod arrow_settings;
 mod target_settings;
 mod calibration;
@@ -46,14 +49,21 @@ use super::markerstyle::MarkerStyle;
 const TRAIL_SECS: f64 = 3.0;
 const REWARD_LOOKBACK: f64 = 2.0;
 
+// Верхняя граница обычного шага на поверхности у Tracker::plausible — 159 ед.
+// Меньшие перемещения и само открытие M не меняют начало обхода.
+const ROUTE_JUMP: f64 = 160.0;
+// Сколько неподтверждённый скачок держит цель и план у прежней позиции,
+// пока вместо привязок приходят только оценки по смещению.
+const JUMP_HOLD: std::time::Duration = std::time::Duration::from_secs(2);
+
 const LOCAL_UID: &str = "local";
-const QUEUE_LIMIT: usize = 300;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
     Map,
     Markers,
     Hotkeys,
+    Settings,
     Calibration,
 }
 
@@ -130,6 +140,9 @@ struct Live {
     game: Option<bool>,
     minimap: Option<bool>,
     last_fix: Option<Instant>,
+    uncertain_layer: bool,
+    /// OCR может завершиться после перехода на другой этаж или смены UID.
+    ignore_rewards_before: Option<Instant>,
     note: String,
 }
 
@@ -157,9 +170,18 @@ pub struct App {
     profile: Profile,
     profiles: Vec<String>,
     tab: Tab,
+    settings: settings::Page,
+    expanded: bool,
+    preview_marker: Option<i64>,
     map: MapView,
     router: Router,
     plan: Option<Plan>,
+    // Смена старта делает недействительным и ответ, который ещё считает планировщик.
+    plan_start_rev: u64,
+    // Старт маршрута уже взят по настоящей привязке на текущем слое.
+    plan_anchored: bool,
+    // Пока дальний скачок не подтверждён, выбираем цель и строим план от прежней позиции.
+    jump_from: Option<(PlayerPose, Instant)>,
     plan_sig: Option<String>,
     plan_job: Option<(String, Receiver<Plan>)>,
     pose: Option<PlayerPose>,
@@ -169,8 +191,10 @@ pub struct App {
     search: String,
     queue_view: QueueView,
     routes: Vec<RouteCard>,
+    category_count: usize,
+    collected_count: usize,
     pool: Vec<Marker>,
-    state: HashMap<i64, String>,
+    state: std::sync::Arc<HashMap<i64, String>>,
     dirty: bool,
     engine: Engine,
     live: Live,
@@ -198,7 +222,7 @@ pub struct App {
     game_above: bool,
     game_above_check: Option<Instant>,
     game_above_hidden: bool,
-    /// в карточке цели раскрыт список следующих остановок
+    /// открыто окно очереди маршрута
     next_open: bool,
     /// счётчик изменений точек, отметок, фильтров и плана — по нему устаревают `lists`
     rev: u64,
@@ -233,10 +257,7 @@ impl App {
         };
         let uid = cfg.data.get("last_profile").and_then(Value::as_str).unwrap_or(LOCAL_UID).to_string();
         let profile = Profile::open(&uid, None).or_else(|_| Profile::open(LOCAL_UID, None)).expect("профиль");
-        let tiles = [paths::map_tiles_dir(), std::env::current_dir().unwrap_or_default().join("data").join("map")]
-            .into_iter()
-            .find(|d| d.join("0_0.webp").is_file() || d.join("0_0.png").is_file())
-            .unwrap_or_else(paths::map_tiles_dir);
+        let tiles = paths::map_tiles_dir();
         let hold = cfg.nav().get("hold_distance").and_then(Value::as_f64);
         let mut router = Router::new(hold);
         router.mode = cfg.nav().get("route_mode").and_then(Value::as_str).unwrap_or("plan").to_string();
@@ -250,9 +271,15 @@ impl App {
             data_file,
             profile,
             tab: Tab::Map,
+            settings: settings::Page::Minimap,
+            expanded: false,
+            preview_marker: None,
             map: MapView::new(tiles),
             router,
             plan: None,
+            plan_start_rev: 0,
+            plan_anchored: false,
+            jump_from: None,
             plan_sig: None,
             plan_job: None,
             pose: None,
@@ -261,8 +288,10 @@ impl App {
             search: String::new(),
             queue_view: QueueView::Remaining,
             routes: vec![],
+            category_count: 0,
+            collected_count: 0,
             pool: vec![],
-            state: HashMap::new(),
+            state: Default::default(),
             dirty: true,
             engine: Engine::Off,
             live: Live::default(),
@@ -326,10 +355,18 @@ impl App {
                 app.dialog = Some(Dialog::Progress);
                 Tab::Map
             }
-            Some("arrow") => {
-                app.dialog = Some(Dialog::Arrow);
-                Tab::Map
+            Some("settings" | "minimap") => Tab::Settings,
+            Some("arrow" | "interface" | "route" | "profile") => {
+                app.settings = match app.opts.tab.as_deref() {
+                    Some("arrow") => settings::Page::Arrow,
+                    Some("interface") => settings::Page::Interface,
+                    Some("route") => settings::Page::Route,
+                    _ => settings::Page::Profile,
+                };
+                Tab::Settings
             }
+            Some("targets") => { app.choose_targets(); Tab::Map }
+            Some("queue") => { app.next_open = true; Tab::Map }
             Some("mapwiz") => {
                 app.mapwiz = Some(map_wizard::MapWiz::Intro);
                 Tab::Map
@@ -348,7 +385,6 @@ impl App {
             }
             Some("toast") => {
                 app.toast_mark(app.markers.first().map_or(1, |m| m.id), "collected");
-                app.next_open = true;
                 Tab::Map
             }
             Some("admin") => {
@@ -372,6 +408,13 @@ impl App {
         if let Some((x, y, h)) = app.opts.demo_pose {
             let mut p = PlayerPose::at(x, y);
             p.heading = Some(h);
+            if app.level() > 0 {
+                p.layer = "sewer".into();
+                p.floor = crate::sewer::FLOORS.iter().enumerate().position(|(i, f)| {
+                    let [l, t, r, b] = app.map.shift.bounds(i);
+                    (l..=r).contains(&x) && (t..=b).contains(&y) && f.level == app.level()
+                });
+            }
             app.pose = Some(p);
         }
         if !app.markers.is_empty() {
@@ -390,7 +433,28 @@ impl App {
     }
 
     // ------------------------------------------------------------ данные
+    // Автоматический слой существует только при привязке. В config остаётся
+    // прежний ручной выбор пользователя, включая «Оба слоя».
+    fn follow_layer(&self) -> bool {
+        self.cfg.nav().get("follow_layer").and_then(Value::as_bool).unwrap_or(true)
+    }
+
+    fn tracked(&self) -> Option<&PlayerPose> {
+        self.pose.as_ref().filter(|p| matches!(p.source.as_str(), "minimap" | "fullmap" | "relative"))
+    }
+
+    fn level(&self) -> u8 {
+        if self.nav_str("layer") != "sewer" {return 0}
+        if self.follow_layer() && let Some(i) = self.tracked().and_then(|p| p.floor) {
+            return crate::sewer::FLOORS[i].level;
+        }
+        self.cfg.nav().get("sewer_level").and_then(Value::as_u64).unwrap_or(1).clamp(1, 4) as u8
+    }
+
     fn nav_str(&self, k: &str) -> String {
+        if k == "layer" && self.follow_layer() && let Some(p) = self.tracked() {
+            return p.layer.clone();
+        }
         self.cfg.nav().get(k).map(s).unwrap_or_default()
     }
 
@@ -401,6 +465,10 @@ impl App {
 
     fn show_collected(&self) -> bool {
         self.cfg.nav().get("show_collected").and_then(Value::as_bool).unwrap_or(false)
+    }
+
+    fn show_codes(&self) -> bool {
+        self.cfg.nav().get("show_codes").and_then(Value::as_bool).unwrap_or(true)
     }
 
     /// Цепочка «каждый раз к ближайшей» от цели: для линии маршрута в режиме «Ближайшая точка».
@@ -419,12 +487,20 @@ impl App {
         out
     }
 
-    /// Взятые точки маршрута для мини-карты, если их показывать.
-    fn collected_shown(&self) -> Vec<Marker> {
-        if !self.show_collected() {
-            return vec![];
-        }
-        self.pool.iter().filter(|m| self.state.get(&m.id).map(String::as_str) == Some("collected")).cloned().collect()
+    fn map_points(&self) -> std::sync::Arc<Vec<Marker>> {
+        // взятые скрываются переключателем «Показывать взятые» (в очереди «Взято» они остаются)
+        // слой карты: «Оба» — все точки; иначе только выбранный слой (текущая цель видна всегда)
+        let layer = self.nav_str("layer");
+        let keep_collected = self.show_collected();
+        let target_id = self.target.as_ref().map(|m| m.id);
+        self.listed("map-points", |a| {
+            a.pool
+                .iter()
+                .filter(|m| layer.is_empty() || m.layer == layer || Some(m.id) == target_id)
+                .filter(|m| keep_collected || a.state.get(&m.id).map(String::as_str) != Some("collected"))
+                .cloned()
+                .collect()
+        })
     }
 
     /// «Эффективный» (порядок от планировщика) или «Ближайшая точка»; ближайшая не ждёт планировщик.
@@ -433,11 +509,12 @@ impl App {
             return;
         }
         self.router.mode = mode.to_string();
-        self.router.unlock();
+        self.router.lock(None);
+        self.plan_start_rev += 1;
         self.set_nav("route_mode", json!(mode));
         self.say(if mode == "nearest" { t!("Порядок: всегда к ближайшей точке", "Order: always the nearest point").into() }
                  else { t!("Порядок: эффективный маршрут", "Order: efficient route").into() });
-        self.retarget();
+        self.refresh();
     }
 
     /// Отметки убранных дублей базы переносятся на оставленные записи (после загрузки базы и смены профиля).
@@ -453,7 +530,22 @@ impl App {
     }
 
     fn set_nav(&mut self, k: &str, v: Value) {
+        self.preview_marker = None;
         let _ = self.cfg.set_nav(k, v);
+        if matches!(k, "layer" | "follow_layer" | "sewer_level") {
+            let mode = crate::sewer::Mode::from_config(&self.cfg.data);
+            if let Engine::On(w) = &self.engine {
+                w.set_tracking_mode(mode);
+                if self.tracked().is_some_and(|p| !mode.allows(p.floor)) {
+                    self.pose = None;
+                    self.jump_from = None;
+                    self.live.last_fix = None;
+                    self.trail.clear();
+                    self.overlays.reset();
+                    self.live.ignore_rewards_before = Some(Instant::now());
+                }
+            }
+        }
         self.dirty = true;
     }
 
@@ -461,7 +553,8 @@ impl App {
         self.profile.status(id).to_string()
     }
 
-    /// Точки маршрута (как _pool_for): у «Эффективного способа» слой не ограничивается, лишние отбрасываются.
+    /// До первой привязки «Эффективный способ» показывает оба слоя,
+    /// если пользователь не закрепил конкретный слой вручную.
     fn pool_for(&self, preset: &str, hidden: &crate::config::HiddenTargets) -> Vec<Marker> {
         let types = self.cfg.presets().into_iter().find(|(n, _)| n == preset).and_then(|(_, t)| t);
         let efficient = preset == EFFICIENT;
@@ -480,15 +573,27 @@ impl App {
             s.remove(REMOVED_ON_TRACKER);
             s
         };
+        let following = self.follow_layer() && self.tracked().is_some();
+        let level = self.level();
         let f = Filter {
             types: Types::from_preset(types.map(|s| s.into_iter().collect::<Vec<_>>()).as_deref()),
             districts: (!district.is_empty()).then(|| [district].into()),
-            layer: if efficient || layer.is_empty() { None } else { Some(layer) },
+            layer: if (efficient && self.follow_layer() && !following && level == 0) || layer.is_empty() { None } else { Some(layer) },
             statuses: Some(statuses),
             id_query: None,
         };
+        let underground = self.tracked().filter(|_| following || level != 0).and_then(|p| p.floor)
+            .filter(|&i| crate::sewer::Mode::from_config(&self.cfg.data).allows(Some(i)));
         let base: Vec<Marker> = markers::filter_markers(self.markers.iter().filter(|m| !hidden.contains(m)), &f)
-            .into_iter().cloned().collect();
+            .into_iter().filter(|m| {
+                if let Some(i) = underground {
+                    return self.map.shift.on_floor(m, i);
+                }
+                level == 0 || self.map.shift.floor(m).is_none_or(|i| {
+                    let floor = &crate::sewer::FLOORS[i];
+                    floor.level == level
+                })
+            }).cloned().collect();
         if !efficient {
             return base;
         }
@@ -504,7 +609,7 @@ impl App {
         }
         self.dirty = false;
         self.rev += 1;
-        self.state = self.markers.iter().map(|m| (m.id, self.st(m.id))).collect();
+        self.state = self.markers.iter().map(|m| (m.id, self.st(m.id))).collect::<HashMap<_, _>>().into();
         let mut names: Vec<String> = self.cfg.presets().into_iter().map(|(n, _)| n).collect();
         if let Some(i) = names.iter().position(|n| n == crate::config::CUSTOM) {
             let custom = names.remove(i);
@@ -524,6 +629,9 @@ impl App {
             })
             .collect();
         self.pool = self.pool_for(&self.preset(), &hidden);
+        let types: HashSet<_> = self.pool.iter().map(|m| m.type_id).collect();
+        self.category_count = types.into_iter().map(target_settings::category).collect::<HashSet<_>>().len();
+        self.collected_count = self.pool.iter().filter(|m| self.state[&m.id] == "collected").count();
         self.ensure_plan();
         self.retarget();
     }
@@ -562,24 +670,33 @@ impl App {
         self.pool.iter().filter(|m| self.state.get(&m.id).map(String::as_str) == Some("postponed")).map(|m| m.id).collect()
     }
 
+    fn route_key(&self) -> String {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        for m in &self.pool {
+            (m.id, m.x.to_bits(), m.y.to_bits(), &m.layer).hash(&mut h);
+        }
+        format!("{}|{}|{}|{}|{}|{}|{}", self.preset(), self.nav_str("district"), self.nav_str("layer"),
+                self.level(), self.profile.uid, h.finish(), self.plan_start_rev)
+    }
+
     /// Порядок обхода строится в фоне; пока его нет — к ближайшей.
     fn ensure_plan(&mut self) {
         if self.router.mode != "plan" {
             return;
         }
         let active = self.active();
-        let sig = format!("{}|{}|{}|{}|{}", self.preset(), self.nav_str("district"), self.nav_str("layer"), self.profile.uid, self.markers.len());
+        let sig = self.route_key();
         if self.plan_sig.as_deref() != Some(&sig) {
             self.router.set_plan(&[]);
             self.plan = None;
         }
         let missing = self.plan_sig.as_deref() != Some(&sig) || active.iter().any(|m| !self.router.rank.contains_key(&m.id));
         if missing && self.plan_job.is_none() && !active.is_empty() {
-            let start = self.pose.as_ref().map(|p| (p.x, p.y));
-            let layer = match self.nav_str("layer") {
-                l if self.pose.is_none() && !l.is_empty() => l,
-                _ => "surface".to_string(),
-            };
+            let pose = self.jump_from.as_ref().map(|(p, _)| p).or(self.pose.as_ref());
+            let start = pose.map(|p| (p.x, p.y));
+            let layer = pose.map(|p| p.layer.clone())
+                .unwrap_or_else(|| if self.level() > 0 { "sewer".into() } else { "surface".into() });
             let (tx, rx) = channel();
             std::thread::Builder::new().name("plan".into()).spawn(move || {
                 // до 3 с полной загрузки одного ядра — пусть уступает игре
@@ -592,7 +709,19 @@ impl App {
 
     fn poll_plan(&mut self) {
         let Some((sig, rx)) = &self.plan_job else { return };
-        if let Ok(plan) = rx.try_recv() {
+        let plan = match rx.try_recv() {
+            Ok(plan) => plan,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.plan_job = None;
+                self.say(t!("Маршрут не рассчитан. Показываю ближайшие точки.", "Route unavailable. Showing nearby points.").into());
+                return;
+            }
+        };
+        if self.dirty || self.router.mode != "plan" || sig != &self.route_key() {
+            self.plan_job = None;
+            self.dirty = true;
+        } else {
             self.router.set_plan(&plan.order);
             self.rev += 1;
             self.plan_sig = Some(sig.clone());
@@ -609,15 +738,19 @@ impl App {
             return;
         }
         let active = self.active();
-        self.target = self.router.pick(&active, self.pose.as_ref(), &self.postponed());
+        let pose = self.jump_from.as_ref().map(|(p, _)| p).or(self.pose.as_ref());
+        self.target = self.router.pick(&active, pose, &self.postponed());
     }
 
     fn mark(&mut self, id: i64, status: &str) {
+        self.preview_marker = None;
         match self.profile.set_status(id, status, true) {
             Ok(true) => {
                 crate::perf::log(&format!("mark #{id} {status}"));
                 self.toast_mark(id, status);
-                self.router.unlock();
+                if self.router.current.as_ref().is_some_and(|m| m.id == id) {
+                    self.router.lock(None);
+                }
                 self.dirty = true;
             }
             Ok(false) => {}
@@ -640,7 +773,9 @@ impl App {
             return;
         }
         self.mark(id, "remaining");
-        if let Some(m) = self.markers.iter().find(|m| m.id == id).cloned() {
+        if self.st(id) == "remaining"
+            && let Some(m) = self.markers.iter().find(|m| m.id == id).cloned()
+        {
             self.router.lock(Some(m.clone()));
             self.target = Some(m);
         }
@@ -650,6 +785,10 @@ impl App {
         if let Some(ch) = self.profile.undo() {
             self.say(tf!("Отменено: #{} снова «{}»", "Undone: #{} is back to “{}”", ch.marker_id, profile::status_name(&ch.old)));
             self.dirty = true;
+        } else if self.profile.can_undo() {
+            // При сбое записи последнее действие остаётся в стеке для повтора.
+            self.say(t!("Не удалось отменить отметку. Проверьте доступ к журналу и повторите.",
+                        "Could not undo the mark. Check write access to your progress file and try again.").into());
         }
     }
 
@@ -690,9 +829,15 @@ impl App {
         }
         let k = if anim::enabled() { anim::ease(age / anim::SLOW).min(((life - age) / anim::FAST).clamp(0.0, 1.0)) } else { 1.0 };
         let mut undo = false;
-        let max = (ctx.content_rect().width() * 0.5).max(420.0);
+        let bounds = ctx.content_rect();
+        let (x, y, width) = if self.tab == Tab::Map {
+            let side = if !self.expanded && !atlas::compact(bounds.width()) { atlas::side_width(bounds.width()) } else { 0.0 };
+            let y = if !self.expanded && atlas::compact(bounds.width()) { atlas::DOCK_H } else { 0.0 };
+            (-side * 0.5, y + 72.0, bounds.width() - side)
+        } else { (0.0, 24.0, bounds.width()) };
+        let max = (width - if toast.undo { 190.0 } else { 86.0 }).clamp(92.0, 580.0);
         let area = egui::Area::new(egui::Id::unique("toast")).order(egui::Order::Foreground)
-            .anchor(egui::Align2::CENTER_BOTTOM, vec2(0.0, -34.0 + 18.0 * (1.0 - k)))
+            .anchor(egui::Align2::CENTER_BOTTOM, vec2(x, -y + 10.0 * (1.0 - k)))
             .show(ctx, |ui| {
                 ui.multiply_opacity(k);
                 theme::toast_frame(toast.color).show(ui, |ui| {
@@ -729,7 +874,15 @@ impl App {
             return;
         }
         if let Ok(p) = Profile::open(uid, None) {
+            self.preview_marker = None;
+            if matches!(self.dialog, Some(Dialog::Restore(_) | Dialog::Paste(_) | Dialog::Import { .. })) {
+                self.dialog = None;
+            }
+            self.trail.clear();
+            self.auto = AutoCollector::default();
+            self.live.ignore_rewards_before = Some(Instant::now());
             self.profile = p;
+            self.router.lock(None);
             self.cfg.data["last_profile"] = json!(uid);
             let _ = self.cfg.save();
             if !self.profiles.iter().any(|u| u == uid) {
@@ -748,10 +901,7 @@ impl App {
                 let tiles = paths::map_tiles_dir();
                 let (tx, rx) = channel();
                 std::thread::spawn(move || {
-                    let dirs = [tiles, std::env::current_dir().unwrap_or_default().join("data").join("map")];
-                    let r = dirs.iter().find(|d| d.join("0_0.webp").is_file() || d.join("0_0.png").is_file())
-                        .map_or(Err(t!("нет тайлов карты", "no map tiles").to_string()), |d| Reference::load(d));
-                    let _ = tx.send(r);
+                    let _ = tx.send(Reference::load(&tiles));
                 });
                 self.engine = Engine::Starting(rx);
                 self.say(t!("Запускаю чтение экрана…", "Starting screen reading…").into());
@@ -761,6 +911,11 @@ impl App {
                 // остановка ждёт потоки — не в потоке окна
                 std::thread::spawn(move || drop(w));
                 self.live = Live::default();
+                self.trail.clear();
+                self.pose = None;
+                self.jump_from = None;
+                self.overlays.reset();
+                self.dirty = true;
                 self.say(t!("Чтение экрана остановлено", "Screen reading stopped").into());
             }
         }
@@ -768,7 +923,7 @@ impl App {
 
     /// Перезапустить чтение экрана, если оно включено (новая карта — новый эталон).
     pub(super) fn restart_engine_if_on(&mut self) {
-        if matches!(self.engine, Engine::On(_)) {
+        if !matches!(self.engine, Engine::Off) {
             self.toggle_engine();
             self.toggle_engine();
         }
@@ -781,8 +936,9 @@ impl App {
                     // позиция и курс — прямо в наложения; главное окно будим только ради того, что ждать не должно
                     let (c, feed) = (ctx.clone(), self.overlays.feed());
                     let sink = move |e: &Event| match e {
-                        Event::Pose(p, _, captured) if p.source == "minimap" => feed.pose(&c, p.x, p.y, p.heading, *captured),
+                        Event::Pose(p, _, captured) if matches!(p.source.as_str(), "minimap" | "relative") => feed.pose(&c, p, *captured),
                         Event::Heading(h, captured) => feed.heading(&c, *h, *captured),
+                        Event::Focus(None) | Event::MinimapVisible(false) => feed.hide_minimap(&c),
                         Event::Reward { .. } | Event::Focus(_) | Event::MinimapVisible(_) | Event::Uid(_) => c.request_repaint_of(egui::ViewportId::ROOT),
                         _ => {}
                     };
@@ -793,7 +949,11 @@ impl App {
                     self.engine = Engine::Off;
                     self.say(tf!("Не запустилось: {e}", "Could not start: {e}"));
                 }
-                Err(_) => ctx.request_repaint_after(std::time::Duration::from_millis(100)),
+                Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(100)),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.engine = Engine::Off;
+                    self.say(t!("Не удалось загрузить карту", "Failed to load the map").into());
+                }
             }
         }
         let mut events = vec![];
@@ -820,19 +980,85 @@ impl App {
             }
             Event::Uid(u) => self.switch_profile(&u),
             Event::UidUnreadable => {}
-            Event::Pose(p, _, captured) => {
-                crate::autocollect::push_trail(&mut self.trail, captured, p.clone(), TRAIL_SECS);
+            Event::Pose(p, score, captured) => {
+                // В очереди ещё может быть кадр, полученный до ручной смены слоя.
+                if matches!(self.engine, Engine::On(_)) && !crate::sewer::Mode::from_config(&self.cfg.data).allows(p.floor) {
+                    return;
+                }
+                let transition = self.pose.as_ref().is_none_or(|q| q.layer != p.layer || q.floor != p.floor);
+                let step = self.pose.as_ref().map_or(0., |q| (q.x - p.x).hypot(q.y - p.y));
+                let estimated = p.source == "relative";
+                if transition {
+                    // Оценка по смещению не задаёт старт: его возьмёт первая привязка.
+                    self.plan_anchored = false;
+                    self.jump_from = None;
+                }
+                // Одиночная ошибочная привязка и возврат с неё не должны дважды
+                // сбрасывать маршрут. Скачок засчитываем, только если следующий
+                // кадр остался вдали от прежнего места. Экрану карты верим сразу.
+                // На новом слое первая привязка сама задаёт старт. Не оставляем
+                // скачок с прежнего слоя для повторного пересчёта на следующем кадре.
+                // Оценки по смещению ведутся от новой привязки и скачок не подтверждают.
+                // Если настоящей привязки нет дольше JUMP_HOLD, решаем по последней оценке,
+                // чтобы цель и план не оставались у прежней позиции весь путь по тоннелю.
+                let expired = estimated && self.jump_from.as_ref()
+                    .is_some_and(|(_, at)| captured.saturating_duration_since(*at) >= JUMP_HOLD);
+                let jumped = (!estimated || expired) && self.plan_anchored && match self.jump_from.take() {
+                    Some((from, _)) => (from.x - p.x).hypot(from.y - p.y) >= ROUTE_JUMP,
+                    None if step >= ROUTE_JUMP && p.source != "fullmap" => {
+                        self.jump_from = self.pose.clone().map(|q| (q, captured));
+                        false
+                    }
+                    None => step >= ROUTE_JUMP,
+                };
+                let new_start = (!estimated && !self.plan_anchored) || jumped;
+                if new_start {
+                    self.plan_anchored = true;
+                    self.plan_start_rev += 1;
+                    // Не удерживать прежнюю автоматическую цель в новом районе.
+                    // Закреплённую проверит retarget по обновлённому списку.
+                    if !self.router.locked { self.router.lock(None); }
+                }
+                if transition {
+                    self.trail.clear();
+                    if self.follow_layer() || self.nav_str("layer") == "sewer" {
+                        self.preview_marker = None;
+                        // У старых меток без этажа область может быть общей для двух схем.
+                        // После смены пула retarget сам снимет недоступное закрепление.
+                        if self.pose.is_some() && !self.router.locked { self.router.lock(None); }
+                        self.map.reset_framing();
+                        self.dirty = true;
+                    }
+                }
+                // Смещение по двум кадрам помогает пройти коридор, но не
+                // доказывает местоположение сундука.
+                if estimated || self.live.uncertain_layer || (transition && self.tracked().is_some()) {
+                    self.live.ignore_rewards_before = Some(self.live.ignore_rewards_before.map_or(captured, |t| t.max(captured)));
+                }
+                self.live.uncertain_layer = estimated;
+                if estimated {
+                    self.trail.clear();
+                } else {
+                    crate::autocollect::push_trail(&mut self.trail, captured, p.clone(), TRAIL_SECS);
+                }
                 if p.source == "fullmap" {
                     self.say(tf!("Позиция взята с экрана карты: {:.0}, {:.0}", "Position taken from the map screen: {:.0}, {:.0}", p.x, p.y));
                 }
-                if self.pose_log.elapsed().as_millis() >= 250 || p.source == "fullmap" {
+                if transition || self.pose_log.elapsed().as_millis() >= 250 || p.source == "fullmap" {
                     self.pose_log = Instant::now();
-                    crate::perf::log(&format!("pose {:.1} {:.1} {:.1} {}", p.x, p.y, p.heading.unwrap_or(-1.0), p.source));
+                    let floor = p.floor.map(|i| &crate::sewer::FLOORS[i]);
+                    crate::perf::log(&format!("pose {:.1} {:.1} {:.1} {} layer={} level={} zone={} score={score:.3} zoom={:.2}",
+                        p.x, p.y, p.heading.unwrap_or(-1.0), p.source, p.layer, floor.map_or(0, |f| f.level),
+                        floor.map_or("city", |f| f.slug.as_str()), p.minimap_zoom));
                 }
-                let moved = self.pose.as_ref().is_none_or(|q| (q.x - p.x).hypot(q.y - p.y) > 2.0);
+                self.live.last_fix = (!estimated).then_some(captured);
                 self.pose = Some(p);
-                self.live.last_fix = Some(Instant::now());
-                if moved {
+                // Сначала сменить пул целей, затем выбирать цель. В этой же
+                // пачке событий может идти уведомление о награде.
+                if new_start || (transition && (self.follow_layer() || self.nav_str("layer") == "sewer")) {
+                    self.dirty = true;
+                    self.refresh();
+                } else if transition || step > 2.0 {
                     self.retarget();
                 }
             }
@@ -842,7 +1068,14 @@ impl App {
                 }
             }
             Event::MinimapVisible(v) => self.live.minimap = Some(v),
-            Event::State(_, text) => self.live.note = text,
+            Event::State(key, text) => {
+                if key == "uncertain_layer" {
+                    self.trail.clear();
+                    self.live.uncertain_layer = true;
+                    self.live.last_fix = None;
+                }
+                self.live.note = text;
+            }
             Event::Perf(_) => {} // поток сам пишет в журнал
             Event::Reward { lines, detected, .. } => self.on_reward(lines, detected),
         }
@@ -851,12 +1084,14 @@ impl App {
     fn on_reward(&mut self, lines: Vec<String>, detected: Instant) {
         let enabled = self.cfg.data["autocollect"]["enabled"].as_bool().unwrap_or(true);
         let Some(cur) = self.pose.clone() else { return };
-        if !enabled {
+        if !enabled || self.live.uncertain_layer || self.live.ignore_rewards_before.is_some_and(|t| detected < t) {
             return;
         }
-        let mut state = self.state.clone();
+        let mut state = (*self.state).clone();
         let hidden = self.cfg.hidden_targets();
-        for m in self.markers.iter().filter(|m| hidden.contains(m)) {
+        for m in self.markers.iter().filter(|m| {
+            hidden.contains(m) || cur.floor.is_some_and(|i| !self.map.shift.on_floor(m, i))
+        }) {
             state.insert(m.id, "hidden".into());
         }
         let st = move |id: i64| state.get(&id).cloned().unwrap_or_else(|| "remaining".into());
@@ -909,10 +1144,21 @@ impl App {
         self.cfg.data[section]["enabled"].as_bool().unwrap_or(false)
     }
 
+    fn show_target_line(&self) -> bool {
+        self.cfg.data["minimap_overlay"]["show_target_line"].as_bool().unwrap_or(true)
+    }
+
     fn toggle_cfg(&mut self, section: &str) {
-        let on = !self.cfg_on(section);
-        self.cfg.data[section]["enabled"] = json!(on);
-        let _ = self.cfg.save();
+        self.set_overlay_option(section, "enabled", !self.cfg_on(section));
+    }
+
+    fn set_overlay_option(&mut self, section: &str, key: &str, on: bool) {
+        let old = self.cfg.data[section][key].take();
+        self.cfg.data[section][key] = json!(on);
+        if let Err(e) = self.cfg.save() {
+            self.cfg.data[section][key] = old;
+            self.say(tf!("Не удалось сохранить настройки: {e}", "Could not save settings: {e}"));
+        }
     }
 
     /// Клавиши занимаются в системе, только пока нужны: по умолчанию — пока в фокусе игра
@@ -923,7 +1169,9 @@ impl App {
         }
         self.hk_check = Instant::now();
         let only_game = self.cfg.data["hotkeys"]["only_in_game"].as_bool().unwrap_or(true);
-        let want = !only_game || winapi::foreground_game_window(GAME_PROCESS).is_some();
+        let want = self.hk_capture.is_none() && self.opts.screenshot.is_none()
+            && self.cfg.data["hotkeys"]["enabled"].as_bool().unwrap_or(true)
+            && (!only_game || winapi::foreground_game_window(GAME_PROCESS).is_some());
         if want == self.hk.is_some() {
             return;
         }
@@ -974,24 +1222,38 @@ impl App {
         egui::Panel::top("admin").show_separator_line(false).resizable(false)
             .frame(egui::Frame::new().fill(tone.fill).inner_margin(egui::Margin::symmetric(space::LG as i8, 7)))
             .show(ui, |ui| {
+                let compact = ui.available_width() < 640.0;
+                let restart = |ui: &mut egui::Ui| {
+                    let width = compact.then(|| ui.available_width());
+                    theme::button_icon(ui, Kind::Secondary, icon::SHIELD_CHECK,
+                        t!("Перезапустить от администратора", "Restart as administrator"), width)
+                        .on_hover_text(t!("Windows спросит разрешение. Отметки и настройки сохранены",
+                                          "Windows will ask for permission. Your marks and settings are saved"))
+                        .clicked()
+                };
+                let mut clicked = false;
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(icon::SHIELD_WARNING).font(theme::regular(font::ICON + 3.0)).color(color::WARN));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if theme::icon_button(ui, icon::X, None).on_hover_text(t!("Скрыть", "Hide")).clicked() {
                             self.game_above_hidden = true;
                         }
-                        if theme::button_icon(ui, Kind::Secondary, icon::SHIELD_CHECK, t!("Перезапустить от администратора", "Restart as administrator"), None)
-                            .on_hover_text(t!("Windows спросит разрешение. Отметки и настройки сохранены", "Windows will ask for permission. Your marks and settings are saved")).clicked() {
-                            self.restart_elevated(ui.ctx());
+                        if !compact {
+                            clicked = restart(ui);
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.add(egui::Label::new(RichText::new(t!(
-                                "Игра запущена от администратора, а SvinoPonos нет: горячие клавиши в игре не сработают.",
-                                "The game runs as administrator and SvinoPonos does not: hotkeys will not work in the game."
-                            )).color(color::TEXT)).wrap());
+                            let text = t!("Игра запущена от администратора. Горячие клавиши в игре не сработают.",
+                                          "The game is running as administrator. In-game hotkeys won’t work.");
+                            ui.add(egui::Label::new(RichText::new(text).color(color::TEXT)).wrap());
                         });
                     });
                 });
+                if compact {
+                    clicked = restart(ui);
+                }
+                if clicked {
+                    self.restart_elevated(ui.ctx());
+                }
             });
     }
 
@@ -1011,13 +1273,7 @@ impl App {
 
     fn arrow_info(&self) -> ArrowInfo {
         let Some(m) = &self.target else { return ArrowInfo::default() };
-        let show_code = self.cfg.nav().get("show_codes").and_then(Value::as_bool).unwrap_or(true);
-        let mut info = ArrowInfo {
-            title: format!("#{} {}", m.id, glossary::type_name(&m.type_en, &m.type_ru)),
-            badge: glossary::place_badge_name(&m.hint, &m.layer),
-            code: if show_code { m.code.clone().unwrap_or_default() } else { String::new() },
-            ..Default::default()
-        };
+        let mut info = ArrowInfo::for_marker(m, self.show_codes());
         match &self.pose {
             Some(p) => {
                 info.bearing = Some(bearing(p.x, p.y, m.x, m.y));
@@ -1025,41 +1281,47 @@ impl App {
                 info.has_heading = p.heading.is_some();
                 info.stale = self.live.last_fix.is_none_or(|t| t.elapsed().as_secs_f64() > 3.0);
                 info.distance = tf!("{:.0} ед.", "{:.0} units", m.dist2d(p.x, p.y));
+                if p.source == "relative" {
+                    info.distance.insert(0, '≈');
+                }
             }
             None => info.paused = t!("Позиция неизвестна — откройте карту (M)", "Position unknown: open the map (M)").into(),
         }
         info
     }
 
-    fn preview_overlays(&self, ctx: &egui::Context) {
-        let Some(p) = self.pose.clone() else { return };
-        let info = self.arrow_info();
-        let route: Vec<Marker> = {
-            let active = self.active();
-            self.router.queue(&active, self.pose.as_ref(), &self.postponed(), 60).into_iter().cloned().collect()
-        };
-        let collected = self.collected_shown();
-        let scene = MinimapScene {
-            markers: &route,
-            collected: &collected,
-            target: self.target.as_ref(),
-            show_codes: true,
-            map_tex: self.map.texture_id(),
-            map_size: (self.map.size().x as f64, self.map.size().y as f64),
-            map_opacity: 0.35,
+    fn minimap_scene(&self, pose: &PlayerPose) -> SceneData {
+        SceneData {
+            minimap_zoom: pose.minimap_zoom,
+            show_target_line: self.show_target_line(),
+            markers: self.map_points(),
+            state: self.state.clone(),
+            target: self.target.clone(),
+            floor: pose.floor,
             circle: self.cfg.minimap_circle(),
-            style: &self.style,
-        };
-        let look = super::overlay::ArrowLook::from_cfg(&self.cfg.data["overlay"]);
-        egui::Area::new(egui::Id::unique("pv_arrow")).fixed_pos(egui::pos2(560.0, 80.0)).order(egui::Order::Foreground).show(ctx, |ui| {
-            let (_, _) = ui.allocate_exact_size(look.size(), egui::Sense::hover());
-            super::overlay::paint_arrow(ui, &info, info.angle.unwrap_or(0.0), &look);
-        });
+            style: self.style.clone(),
+        }
+    }
+
+    fn preview_overlays(&self, ctx: &egui::Context) {
+        let Some(p) = &self.pose else { return };
+        if self.cfg_on("overlay") {
+            let info = self.arrow_info();
+            let look = super::overlay::ArrowLook::from_cfg(&self.cfg.data["overlay"]);
+            egui::Area::new(egui::Id::unique("pv_arrow")).fixed_pos(egui::pos2(560.0, 80.0)).order(egui::Order::Foreground).show(ctx, |ui| {
+                let (_, _) = ui.allocate_exact_size(look.size_for(&info), egui::Sense::hover());
+                super::overlay::paint_arrow(ui, &info, info.angle.unwrap_or(0.0), &look);
+            });
+        }
+        if !self.cfg_on("minimap_overlay") {
+            return;
+        }
+        let scene = self.minimap_scene(p);
+        let radius = scene.circle.2 as f32;
         egui::Area::new(egui::Id::unique("pv_mm")).fixed_pos(egui::pos2(320.0, 100.0)).order(egui::Order::Foreground).show(ctx, |ui| {
-            let (rect, _) = ui.allocate_exact_size(vec2(152.0, 152.0), egui::Sense::hover());
-            ui.painter().circle_filled(rect.center(), 75.0, Color32::from_rgb(40, 44, 36));
+            let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(radius * 2.0 + 4.0), egui::Sense::hover());
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-            super::overlay::paint_minimap(&mut child, &scene, p.x, p.y, p.heading.unwrap_or(0.0), crate::locator::MAP_PER_PX as f64, 74.0, false);
+            super::overlay::paint_minimap(&mut child, &scene.view(), p.x, p.y, p.heading.unwrap_or(0.0), (crate::locator::MAP_PER_PX / p.minimap_zoom) as f64, radius);
         });
     }
 
@@ -1070,20 +1332,10 @@ impl App {
         let running = matches!(self.engine, Engine::On(_)) && self.live.game == Some(true);
         let win = self.game_win.filter(|_| running);
         let arrow_on = win.is_some() && self.cfg_on("overlay");
-        let mm_on = win.is_some() && self.cfg_on("minimap_overlay") && self.live.minimap != Some(false)
-            && self.pose.as_ref().is_some_and(|p| p.source == "minimap");
+        let mm_on = win.is_some() && self.cfg_on("minimap_overlay") && self.live.minimap != Some(false);
         let arrow_cfg = self.cfg.data["overlay"].clone();
-        let scene = mm_on.then(|| SceneData {
-            markers: self.queue_list("overlay", 60),
-            collected: self.listed("overlay-collected", App::collected_shown),
-            target: self.target.clone(),
-            show_codes: self.cfg.nav().get("show_codes").and_then(Value::as_bool).unwrap_or(true),
-            map_tex: self.map.texture_id(),
-            map_size: (self.map.size().x as f64, self.map.size().y as f64),
-            map_opacity: self.cfg.data["minimap_overlay"]["map_opacity"].as_f64().unwrap_or(0.35) as f32,
-            circle: self.cfg.minimap_circle(),
-            style: self.style.clone(),
-        });
+        let scene = self.pose.as_ref().filter(|p| mm_on && matches!(p.source.as_str(), "minimap" | "relative"))
+            .map(|p| self.minimap_scene(p));
         let arrow = arrow_on.then(|| (self.arrow_info(), &arrow_cfg));
         self.overlays.show(ctx, win.as_ref(), arrow, scene);
     }
@@ -1095,111 +1347,11 @@ impl App {
     // ------------------------------------------------------------ окно
     /// Шапка: слева логотип, версия и профиль; по центру вкладки; справа состояние, наложения, «Старт» и меню.
     /// При узком окне чипы состояния сжимаются до точек, затем вкладки — до значков (ничего не перекрывается).
-    fn top_bar(&mut self, ui: &mut egui::Ui) {
-        let full = ui.max_rect();
-        let tabs = [(icon::MAP_TRIFOLD, t!("Карта", "Map")), (icon::MAP_PIN, t!("Маркеры", "Markers")), (icon::KEYBOARD, t!("Горячие клавиши", "Hotkeys"))];
-        let pills = self.status_pills();
-        let (start_ic, start_text, running) = match self.engine {
-            Engine::Off => (icon::PLAY, t!("Старт", "Start"), false),
-            Engine::Starting(_) => (icon::HOURGLASS_MEDIUM, t!("Запуск", "Starting"), true),
-            Engine::On(_) => (icon::STOP, t!("Стоп", "Stop"), true),
-        };
-        // ширины групп заранее: так решаем, что сжать (сначала чипы до точек, потом название, потом вкладки до значков)
-        let gap = space::SM;
-        let profile_w = 176.0;
-        let brand_w = theme::text_width(ui, "SvinoPonos", theme::semibold(17.0)) + gap
-            + theme::badge_width(ui, &format!("v{}", env!("CARGO_PKG_VERSION"))) + gap;
-        let left_w = 30.0 + gap + space::LG + profile_w;
-        let start_w = (theme::text_width(ui, &start_text.to_uppercase(), theme::semibold(font::BODY + 1.0)) + 8.0 + 16.0 + 2.0 * space::LG).max(104.0);
-        let tools_w = 3.0 * size::ICON_BTN + 2.0 * space::XS + space::MD + start_w + gap + size::ICON_BTN;
-        let pills_w = |compact: bool| pills.iter().map(|p| theme::status_pill_width(ui, &p.1, compact)).sum::<f32>() + 2.0 * 6.0 + space::MD;
-        let room = full.width() - left_w - tools_w - 2.0 * space::LG;
-        let tabs_full = theme::tab_bar_width(ui, &tabs, false);
-        let compact_pills = room - brand_w - pills_w(false) < tabs_full;
-        let show_brand = room - brand_w - pills_w(compact_pills) >= tabs_full || !compact_pills;
-        let icon_tabs = room - if show_brand { brand_w } else { 0.0 } - pills_w(compact_pills) < tabs_full;
-
-        // слева
-        let mut left_end = full.left();
-        ui.scope_builder(egui::UiBuilder::new().max_rect(full).layout(Layout::left_to_right(Align::Center)), |ui| {
-            crate::ui::logo::logo(ui, 30.0);
-            if show_brand {
-                ui.label(RichText::new("SvinoPonos").font(theme::semibold(17.0)).color(color::TEXT));
-                theme::version_badge(ui, env!("CARGO_PKG_VERSION"));
-            }
-            ui.add_space(space::LG - gap);
-            let cur = self.profile.uid.clone();
-            let mut pick = None;
-            egui::ComboBox::from_id_salt("profile")
-                .selected_text(theme::with_icon(icon::USER_CIRCLE, &profile_title(&cur)))
-                .width(profile_w)
-                .show_ui(ui, |ui| {
-                    for u in &self.profiles {
-                        if ui.selectable_label(*u == cur, profile_title(u)).clicked() {
-                            pick = Some(u.clone());
-                        }
-                    }
-                });
-            if let Some(u) = pick {
-                self.switch_profile(&u);
-            }
-            left_end = ui.min_rect().right();
-        });
-
-        // справа (справа налево)
-        let mut right_start = full.right();
-        ui.scope_builder(egui::UiBuilder::new().max_rect(full).layout(Layout::right_to_left(Align::Center)), |ui| {
-            let more = theme::icon_button(ui, icon::DOTS_THREE, None).on_hover_text(t!("Ещё: перенос отметок, копии, база точек, язык", "More: import, backups, markers database, language"));
-            egui::Popup::menu(&more).show(|ui| self.more_menu(ui));
-            let r = theme::start_button(ui, start_ic, start_text, running, false);
-            if r.on_hover_text(tf!("Чтение экрана игры · {}", "Read the game screen · {}", self.hotkey_text("startstop"))).clicked() {
-                self.toggle_engine();
-            }
-            ui.add_space(space::MD - gap);
-            ui.spacing_mut().item_spacing.x = space::XS;
-            if theme::icon_button(ui, icon::CHART_BAR, None).on_hover_text(t!("Прогресс исследования города по районам — как считает игра", "City exploration progress by district, as the game counts it")).clicked() {
-                self.dialog = Some(Dialog::Progress);
-            }
-            for (sec, ic, name, hint, key) in [("minimap_overlay", icon::COMPASS, t!("Мини-карта", "Minimap"), t!("Точки и линия к цели поверх мини-карты игры", "Markers and a line to the target on the game minimap"), "minimap"),
-                                               ("overlay", icon::NAVIGATION_ARROW, t!("Стрелка", "Arrow"), t!("Стрелка с расстоянием поверх игры", "Arrow with distance over the game"), "arrow")] {
-                let on = self.cfg_on(sec);
-                let state = if on { t!("вкл", "on") } else { t!("выкл", "off") };
-                let more = if sec == "overlay" { t!("\nПравый щелчок — вид и место стрелки", "\nRight-click: arrow look and position") } else { "" };
-                let r = theme::icon_button(ui, ic, Some(on)).on_hover_text(format!("{name} ({state})\n{hint} · {}{more}", self.hotkey_text(key)));
-                if r.clicked() {
-                    self.toggle_cfg(sec);
-                }
-                if sec == "overlay" && r.secondary_clicked() {
-                    self.dialog = Some(Dialog::Arrow);
-                }
-            }
-            ui.add_space(space::MD);
-            ui.spacing_mut().item_spacing.x = 6.0;
-            for (tone, text, hint) in pills.iter().rev() {
-                theme::status_pill(ui, *tone, text, hint, compact_pills);
-            }
-            right_start = ui.min_rect().left();
-        });
-
-        // вкладки — по центру окна, если помещаются, иначе между группами
-        let tw = theme::tab_bar_width(ui, &tabs, icon_tabs);
-        let lo = left_end + space::LG;
-        let hi = right_start - space::LG - tw;
-        let x = (full.center().x - tw / 2.0).clamp(lo, hi.max(lo));
-        let rect = egui::Rect::from_min_size(egui::pos2(x, full.top()), vec2(tw, full.height()));
-        ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(Layout::left_to_right(Align::Center)), |ui| {
-            let order = [Tab::Map, Tab::Markers, Tab::Hotkeys];
-            let sel = order.iter().position(|t| *t == self.tab);
-            if let Some(i) = theme::tab_bar(ui, &tabs, sel, icon_tabs) {
-                self.tab = order[i];
-            }
-        });
-    }
-
     /// Чипы состояния: игра, UID, позиция (тон + слово).
     fn status_pills(&self) -> Vec<(theme::Tone, String, &'static str)> {
         let off = !matches!(self.engine, Engine::On(_));
         let (pt, ps) = match (&self.pose, self.live.last_fix) {
+            (Some(p), _) if p.source == "relative" => (theme::tone(color::WARN), t!("Позиция: примерно", "Position: estimated")),
             (Some(_), Some(t)) if t.elapsed().as_secs_f64() < 3.0 => (theme::tone(color::OK), t!("Позиция: есть", "Position: yes")),
             (Some(_), _) => (theme::tone(color::WARN), t!("Позиция: давно", "Position: stale")),
             _ => (theme::tone_off(), t!("Позиция: нет", "Position: none")),
@@ -1215,143 +1367,6 @@ impl App {
             (ut, us, t!("Профиль выбирается по UID в углу экрана игры", "The profile is picked by the UID in the corner of the game screen")),
             (pt, ps.to_string(), t!("Где вы на карте — по мини-карте или экрану карты (M)", "Where you are, from the minimap or the map screen (M)")),
         ]
-    }
-
-    fn left_panel(&mut self, ui: &mut egui::Ui) {
-        if theme::button_icon(ui, Kind::Secondary, icon::GEAR, t!("Выбрать цели", "Choose targets"), Some(ui.available_width())).clicked() {
-            self.dialog = Some(Dialog::Targets(target_settings::TargetSettings::new(&self.cfg)));
-        }
-        ui.add_space(space::XS);
-        if ui.available_height() < 640.0 {
-            // низкое окно: маршруты и настройки одной прокруткой, иначе маршрутам не остаётся места
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                self.routes_list(ui);
-                self.left_controls(ui);
-            });
-            return;
-        }
-        // нижняя часть (слои, район, порядок, переключатели, база) закреплена; маршруты прокручиваются над ней
-        egui::Panel::bottom("left_controls").show_separator_line(false).resizable(false).frame(egui::Frame::NONE)
-            .show(ui, |ui| self.left_controls(ui));
-        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.routes_list(ui));
-        });
-    }
-
-    fn routes_list(&mut self, ui: &mut egui::Ui) {
-        theme::caption_icon(ui, icon::PATH, t!("Маршруты", "Routes"));
-        let cur = self.preset();
-        let mut pick = None;
-        ui.add_space(3.0);
-        ui.spacing_mut().item_spacing.y = 6.0;
-        ui.horizontal(|ui| {
-            // поля под свечение выбранной карточки
-            ui.add_space(2.0);
-            ui.vertical(|ui| {
-                ui.set_max_width(ui.available_width() - 4.0);
-                for r in &self.routes {
-                    let frac = if r.total > 0 { (r.total - r.left) as f32 / r.total as f32 } else { 0.0 };
-                    let sub = tf!("осталось {} из {} · {:.0}%", "{} of {} left · {:.0}%", r.left, r.total, frac * 100.0);
-                    if theme::route_card(ui, &tr(&r.name), &sub, frac, r.name == cur).clicked() {
-                        pick = Some(r.name.clone());
-                    }
-                }
-            });
-        });
-        ui.add_space(4.0);
-        ui.spacing_mut().item_spacing.y = space::SM;
-        if let Some(p) = pick {
-            self.set_nav("preset", json!(p));
-        }
-    }
-
-    /// Слой карты: «Поверхность» / «Канализация» и переключатель «Оба слоя» (пустой слой в настройках).
-    fn layer_control(&mut self, ui: &mut egui::Ui) {
-        let layer = self.nav_str("layer");
-        let sel = match layer.as_str() {
-            "surface" => 0,
-            "sewer" => 1,
-            _ => usize::MAX,
-        };
-        if let Some(i) = theme::segmented(ui, &[(t!("Поверхность", "Surface"), None), (t!("Канализация", "Sewer"), None)], sel, true) {
-            self.set_nav("layer", json!(["surface", "sewer"][i]));
-        }
-        let mut both = layer.is_empty();
-        if theme::switch(ui, &mut both, t!("Оба слоя", "Both layers")).changed() {
-            self.set_nav("layer", json!(if both { "" } else { "surface" }));
-        }
-    }
-
-    fn left_controls(&mut self, ui: &mut egui::Ui) {
-        ui.spacing_mut().item_spacing.y = 6.0;
-        ui.add_space(space::SM);
-        let cur = self.preset();
-        let efficient = cur == EFFICIENT;
-        theme::caption_icon(ui, icon::STACK, t!("Слои карты", "Map layers"));
-        self.layer_control(ui);
-        if efficient && !self.nav_str("layer").is_empty() {
-            ui.label(theme::muted(t!("Маршрут идёт по обоим слоям, на карте — только выбранный", "The route covers both layers; the map shows only this one")).size(font::SMALL));
-        }
-        ui.add_space(space::XS);
-        theme::caption_icon(ui, icon::MAP_PIN_AREA, t!("Район", "District"));
-        let district = self.nav_str("district");
-        let mut districts: Vec<String> = self.markers.iter().map(|m| m.district.clone()).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
-        districts.retain(|d| !d.is_empty());
-        let mut pick_d = None;
-        let shown = if district.is_empty() { t!("Все районы", "All districts").to_string() } else { glossary::district_name(&district) };
-        egui::ComboBox::from_id_salt("district")
-            .selected_text(theme::with_icon(icon::MAP_PIN, &shown))
-            .width(ui.available_width())
-            .height(360.0)
-            .show_ui(ui, |ui| {
-                if ui.selectable_label(district.is_empty(), t!("Все районы", "All districts")).clicked() {
-                    pick_d = Some(String::new());
-                }
-                for d in &districts {
-                    if ui.selectable_label(*d == district, glossary::district_name(d)).clicked() {
-                        pick_d = Some(d.clone());
-                    }
-                }
-            });
-        if let Some(d) = pick_d {
-            self.set_nav("district", json!(d));
-        }
-        ui.add_space(space::XS);
-        theme::caption_icon(ui, icon::SIGNPOST, t!("Порядок обхода", "Order"));
-        let nearest = usize::from(self.router.mode == "nearest");
-        if let Some(i) = theme::segmented(ui, &[(t!("Эффективный", "Efficient route"), None), (t!("К ближайшей", "Nearest point"), None)], nearest, true) {
-            self.set_route_mode(if i == 0 { "plan" } else { "nearest" });
-        }
-        self.plan_note(ui);
-        theme::divider(ui);
-        let mut auto = self.cfg.data["autocollect"]["enabled"].as_bool().unwrap_or(true);
-        if theme::switch(ui, &mut auto, t!("Автоотметка сбора", "Auto-mark collected")).on_hover_text(t!("Отмечать точку взятой по уведомлению о награде", "Mark a marker as collected when a reward notification appears")).changed() {
-            self.cfg.data["autocollect"]["enabled"] = json!(auto);
-            let _ = self.cfg.save();
-        }
-        let mut codes = self.cfg.nav().get("show_codes").and_then(Value::as_bool).unwrap_or(true);
-        if theme::switch(ui, &mut codes, t!("Коды сейфов на карте", "Safe codes on the map")).changed() {
-            self.set_nav("show_codes", json!(codes));
-        }
-        let mut collected = self.show_collected();
-        if theme::switch(ui, &mut collected, t!("Показывать взятые", "Show collected"))
-            .on_hover_text(t!("Взятые точки на карте и на мини-карте; в очереди они всегда во вкладке «Взято»",
-                              "Collected markers on the map and the minimap; the queue always lists them under “Collected”"))
-            .changed() {
-            self.set_nav("show_collected", json!(collected));
-        }
-        theme::divider(ui);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            ui.label(RichText::new(icon::DATABASE).size(font::SMALL).color(color::TEXT_SUBTLE));
-            let text = tf!("База: {} ({} точек)", "Database: {} ({} markers)", self.data_file, self.markers.len());
-            // длинное имя файла сокращается, число точек остаётся видно
-            let f = theme::regular(font::SMALL);
-            let rest = theme::text_width(ui, &text, f.clone()) - theme::text_width(ui, &self.data_file, f.clone());
-            let name = theme::fit_text(ui, &self.data_file, f.clone(), ui.available_width() - rest - 2.0);
-            let fitted = tf!("База: {} ({} точек)", "Database: {} ({} markers)", name, self.markers.len());
-            ui.label(RichText::new(fitted).size(font::SMALL).color(color::TEXT_SUBTLE)).on_hover_text(&text);
-        });
     }
 
     /// Строка о плане обхода под переключателем порядка.
@@ -1374,183 +1389,7 @@ impl App {
         }
     }
 
-    fn right_panel(&mut self, ui: &mut egui::Ui) {
-        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.right_content(ui));
-    }
-
-    fn right_content(&mut self, ui: &mut egui::Ui) {
-        // низкое окно: плотнее, подсказка цели — во всплывающей подсказке, чтобы очереди осталось место
-        let tight = ui.ctx().content_rect().height() < 800.0;
-        if tight {
-            ui.spacing_mut().item_spacing.y = 6.0;
-        }
-        let target = self.target.clone();
-        ui.horizontal(|ui| {
-            theme::caption_icon(ui, icon::CROSSHAIR, t!("Текущая цель", "Current target"));
-            if let Some(m) = &target {
-                if theme::button_icon(ui, Kind::Ghost, icon::EYE_SLASH, t!("Скрыть", "Hide"), None)
-                    .on_hover_text(t!("Скрыть эту точку во всех маршрутах", "Hide this point on every route")).clicked() {
-                    let mut hidden = self.cfg.hidden_targets();
-                    hidden.ids.insert(m.id);
-                    self.apply_targets(None, &hidden);
-                }
-            }
-        });
-        // новая цель проявляется, её значок слегка подпрыгивает
-        let (fresh, _) = anim::since_change(ui.ctx(), egui::Id::unique("target-card"), target.as_ref().map(|m| m.id), anim::SLOW);
-        let next: Vec<Marker> = if target.is_some() && !tight && self.next_open { self.next_stops(4) } else { vec![] };
-        let mut go = None;
-        let mut toggle_next = false;
-        let inner = theme::target_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.multiply_opacity(0.25 + 0.75 * anim::ease(fresh));
-            ui.spacing_mut().item_spacing.y = 6.0;
-            match &target {
-                Some(m) => {
-                    let group = glossary::group_of(m.type_id);
-                    let gname = glossary::group_name(&group);
-                    let title = format!("#{}  {}", m.id, glossary::type_name(&m.type_en, &m.type_ru));
-                    let f = theme::semibold(font::DISPLAY - 1.0);
-                    // бейдж группы справа от названия; если названию остаётся мало места — строкой ниже
-                    let bw = theme::badge_width(ui, &gname);
-                    let badge_right = ui.available_width() - 40.0 - bw - space::SM >= 150.0;
-                    ui.horizontal_top(|ui| {
-                        let (r, _) = ui.allocate_exact_size(vec2(32.0, 32.0), egui::Sense::hover());
-                        super::markerstyle::draw_icon(ui.painter(), r.center(), 30.0 + 5.0 * anim::bump(fresh), m.type_id, self.style.color(&group), None);
-                        let tw = ui.available_width() - if badge_right { bw + space::SM } else { 0.0 };
-                        ui.allocate_ui_with_layout(vec2(tw, 0.0), Layout::top_down(Align::Min), |ui| {
-                            ui.set_max_width(tw);
-                            if tight {
-                                // одна строка; полное название — в подсказке
-                                let short = theme::fit_text(ui, &title, f.clone(), tw);
-                                ui.label(RichText::new(short).font(f.clone()).color(color::TARGET)).on_hover_text(&title);
-                            } else {
-                                ui.add(egui::Label::new(RichText::new(&title).font(f.clone()).color(color::TARGET)).wrap());
-                            }
-                            if !badge_right {
-                                theme::badge(ui, &gname, theme::tone(color::TARGET));
-                            }
-                        });
-                        if badge_right {
-                            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                                theme::badge(ui, &gname, theme::tone(color::TARGET));
-                            });
-                        }
-                    });
-                    let badge = glossary::place_badge_name(&m.hint, &m.layer);
-                    let mut line = format!("{} · {}", glossary::district_name(&m.district), m.layer_name());
-                    if !badge.is_empty() {
-                        line.push_str(&format!(" · {badge}"));
-                    }
-                    theme::info_line(ui, icon::MAP_PIN, theme::muted(line).size(font::SMALL), color::TEXT_MUTED);
-                    match &self.pose {
-                        Some(p) => {
-                            let d = m.dist2d(p.x, p.y);
-                            theme::info_line(ui, icon::NAVIGATION_ARROW, RichText::new(tf!("{:.0} ед. от вас", "{:.0} units away", d)).color(color::PLAYER), color::PLAYER);
-                        }
-                        None => {
-                            theme::info_line(ui, icon::LIGHTBULB, theme::muted(t!("Позиция неизвестна — нажмите «Старт» или откройте карту (M)", "Position unknown: press Start or open the map (M)")).size(font::SMALL), color::TARGET);
-                        }
-                    }
-                    if let Some(c) = &m.code {
-                        theme::info_line(ui, icon::LOCK_KEY, RichText::new(tf!("Код сейфа: {c}", "Safe code: {c}")).font(theme::semibold(font::TITLE)).color(color::TARGET), color::TARGET);
-                    }
-                    if !m.hint.is_empty() && !tight {
-                        ui.add(egui::Label::new(theme::muted(format!("“{}”", m.hint)).size(font::SMALL).italics()).wrap());
-                    }
-                    if !tight {
-                        let ic = if self.next_open { icon::CARET_UP } else { icon::CARET_DOWN };
-                        toggle_next = theme::link_button(ui, ic, t!("Дальше по маршруту", "Next stops"), color::TEXT_MUTED).clicked();
-                        for (i, m) in next.iter().enumerate() {
-                            if next_stop_row(ui, i + 2, m, self.pose.as_ref()).clicked() {
-                                go = Some(m.clone());
-                            }
-                        }
-                    }
-                }
-                None => {
-                    let (ic, text) = if self.pool.is_empty() {
-                        (icon::INFO, t!("В маршруте нет точек — смените маршрут или район", "No markers on this route: change the route or district"))
-                    } else {
-                        (icon::CHECK_CIRCLE, t!("Всё собрано", "Everything is collected"))
-                    };
-                    theme::info_line(ui, ic, theme::muted(text), color::TARGET);
-                }
-            }
-        });
-        theme::glow(ui, inner.response.rect, theme::radius::LG, color::TARGET.gamma_multiply(0.5));
-        if toggle_next {
-            self.next_open = !self.next_open;
-        }
-        if let Some(m) = go {
-            self.map.focus(m.x, m.y, 0.6);
-            self.router.lock(Some(m.clone()));
-            self.target = Some(m);
-        }
-        if tight {
-            if let Some(m) = target.as_ref().filter(|m| !m.hint.is_empty()) {
-                inner.response.on_hover_text(format!("“{}”", m.hint));
-            }
-        }
-        ui.add_space(space::SM);
-        let has = target.is_some();
-        ui.add_enabled_ui(has, |ui| {
-            let w = ui.available_width();
-            let taken = target.as_ref().is_some_and(|m| self.st(m.id) == "collected");
-            if taken {
-                // выбрана уже взятая точка (из очереди «Взято» или с карты) — её можно вернуть
-                if theme::primary_with_key(ui, icon::ARROW_COUNTER_CLOCKWISE, t!("Вернуть в невзятые", "Mark not collected"), &self.hotkey_text("uncollect")).clicked() {
-                    self.uncollect(target.as_ref().map(|m| m.id));
-                }
-            } else if theme::primary_with_key(ui, icon::CHECK, t!("Взято", "Collected"), &self.hotkey_text("collect")).clicked() {
-                if let Some(m) = &target {
-                    self.mark(m.id, "collected");
-                }
-            }
-            ui.add_space(2.0);
-            let half = (w - space::SM) / 2.0;
-            ui.horizontal(|ui| {
-                if theme::button_icon(ui, Kind::Secondary, icon::TIMER, t!("Отложить", "Postpone"), Some(half)).on_hover_text(self.hotkey_text("postpone")).clicked() {
-                    if let Some(m) = &target {
-                        self.mark(m.id, "postponed");
-                    }
-                }
-                if theme::button_icon(ui, Kind::Secondary, icon::X, t!("Нет на месте", "Not there"), Some(half)).on_hover_text(self.hotkey_text("review")).clicked() {
-                    if let Some(m) = &target {
-                        self.mark(m.id, "review");
-                    }
-                }
-            });
-            ui.horizontal(|ui| {
-                if theme::button_icon(ui, Kind::Secondary, icon::MAP_TRIFOLD, t!("На карте", "Show on map"), Some(half)).clicked() {
-                    if let Some(m) = &target {
-                        self.map.focus(m.x, m.y, 0.9);
-                    }
-                }
-                let back = if self.router.mode == "nearest" { t!("К ближайшей", "Nearest") } else { t!("К маршруту", "Back to route") };
-                if theme::button_icon(ui, Kind::Secondary, icon::PERSON_SIMPLE_WALK, back, Some(half)).on_hover_text(t!("Снять закрепление и снова вести к ближайшей по плану", "Clear the manual target and go back to the route")).clicked() {
-                    self.router.unlock();
-                    self.retarget();
-                }
-            });
-        });
-        if !tight {
-            ui.add_space(space::XS);
-            theme::divider(ui);
-            ui.add_space(space::XS);
-        }
-
-        ui.horizontal(|ui| {
-            theme::caption_icon(ui, icon::LIST_NUMBERS, t!("Очередь маршрута", "Route queue"));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let r = ui.add_enabled_ui(self.profile.can_undo(), |ui| {
-                    theme::link_button(ui, icon::ARROW_U_UP_LEFT, t!("Отменить", "Undo"), color::TEXT_MUTED)
-                }).inner;
-                if r.on_hover_text(t!("Отменить последнюю отметку (Ctrl+Z)", "Undo the last mark (Ctrl+Z)")).clicked() {
-                    self.undo();
-                }
-            });
-        });
+    fn queue_contents(&mut self, ui: &mut egui::Ui) {
         // те же цвета состояний, что у точек на карте
         let tones = [color::INFO, theme::status_color("postponed"), theme::status_color("review"), theme::status_color("collected")];
         let counts: Vec<(&str, usize, Color32)> = QueueView::ALL.iter().zip(tones).map(|(v, c)| {
@@ -1558,18 +1397,18 @@ impl App {
             (v.title(), n, c)
         }).collect();
         let sel = QueueView::ALL.iter().position(|v| *v == self.queue_view).unwrap_or(0);
-        if let Some(i) = theme::counter_tiles(ui, &counts, sel, if tight { size::TILE_H - 6.0 } else { size::TILE_H }) {
+        if let Some(i) = theme::counter_tiles(ui, &counts, sel, size::TILE_H) {
             self.queue_view = QueueView::ALL[i];
         }
         theme::search_field(ui, &mut self.search, t!("Поиск: #2401, код, район, подсказка", "Search: #2401, code, district, hint"));
-        let list: Vec<Marker> = if self.queue_view == QueueView::Remaining {
-            self.queue_list("queue", QUEUE_LIMIT).to_vec()
-        } else {
-            let want = self.queue_view.state();
-            self.pool.iter().filter(|m| self.state.get(&m.id).map(String::as_str) == Some(want)).take(QUEUE_LIMIT).cloned().collect()
-        };
+        let ordered = (self.queue_view == QueueView::Remaining)
+            .then(|| self.queue_list("queue", self.pool.len()));
+        let source: &[Marker] = ordered.as_ref().map_or(self.pool.as_slice(), |queue| queue.as_slice());
+        let want = self.queue_view.state();
         let q = self.search.trim().to_lowercase();
-        let list: Vec<Marker> = list.into_iter().filter(|m| q.is_empty() || matches_query(m, &q)).collect();
+        let list: Vec<_> = source.iter().filter(|m| {
+            self.state.get(&m.id).is_some_and(|s| s == want) && (q.is_empty() || matches_query(m, &q))
+        }).collect();
         if list.is_empty() {
             ui.add_space(space::SM);
             ui.vertical_centered(|ui| ui.label(theme::muted(if q.is_empty() { t!("Здесь пока пусто", "Nothing here yet") } else { t!("Ничего не найдено", "No matches") }).size(font::SMALL)));
@@ -1577,8 +1416,7 @@ impl App {
         let tid = self.target.as_ref().map(|m| m.id);
         let mut pick = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, size::ROW_H, list.len(), |ui, range| {
-            for m in &list[range] {
-                let group = glossary::group_of(m.type_id);
+            for &m in &list[range] {
                 let sel = Some(m.id) == tid;
                 let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), size::ROW_H), egui::Sense::click());
                 if sel || resp.hovered() {
@@ -1589,7 +1427,7 @@ impl App {
                 }
                 let p = ui.painter();
                 let y = rect.center().y;
-                super::markerstyle::draw_icon(p, egui::pos2(rect.left() + 14.0, y), 20.0, m.type_id, self.style.color(&group), None);
+                super::map::paint_task_badge(p, egui::pos2(rect.left() + 14.0, y), 24.0, m.type_id);
                 let id = format!("#{}", m.id);
                 let idf = theme::semibold(font::BODY);
                 p.text(egui::pos2(rect.left() + 32.0, y), egui::Align2::LEFT_CENTER, &id, idf.clone(), if sel { color::TARGET } else { color::TEXT });
@@ -1610,17 +1448,15 @@ impl App {
                 if resp.clicked() {
                     pick = Some(m.clone());
                 }
-                resp.on_hover_ui(|ui| super::map::marker_tooltip(ui, m, self.state.get(&m.id).map(String::as_str).unwrap_or("remaining")));
+                resp.on_hover_ui(|ui| super::map::marker_tooltip(ui, m, self.state.get(&m.id).map(String::as_str).unwrap_or("remaining"), self.show_codes()));
             }
         });
         if let Some(m) = pick {
-            self.map.focus(m.x, m.y, 0.6);
-            self.router.lock(Some(m.clone()));
-            self.target = Some(m);
+            self.focus_target(m);
+            self.next_open = false;
         }
     }
 
-    /// Карта в скруглённой панели: плавающие кнопки (масштаб, «ко мне», слои) и строка состояния внизу.
     fn map_panel(&mut self, ui: &mut egui::Ui) {
         let route = if self.router.mode == "nearest" {
             // «Ближайшая точка»: линия только через ближайшие остановки цепочкой, без всего плана
@@ -1628,100 +1464,38 @@ impl App {
         } else {
             self.queue_list("map", super::map::NEAR_STOPS * 40)
         };
-        let show_codes = self.cfg.nav().get("show_codes").and_then(Value::as_bool).unwrap_or(true);
-        // взятые скрываются переключателем «Показывать взятые» (в очереди «Взято» они остаются)
-        // слой карты: «Оба» — все точки; иначе только выбранный слой (текущая цель видна всегда)
-        let layer = self.nav_str("layer");
-        let keep_collected = self.show_collected();
-        let target_id = self.target.as_ref().map(|m| m.id);
-        let shown = self.listed("map-points", |a| {
-            a.pool
-                .iter()
-                .filter(|m| layer.is_empty() || m.layer == layer || Some(m.id) == target_id)
-                .filter(|m| keep_collected || a.state.get(&m.id).map(String::as_str) != Some("collected"))
-                .cloned()
-                .collect()
-        });
-        let markers: &[Marker] = &shown;
-        // плавающие кнопки: их области карта не принимает за щелчок по точке
+        let show_codes = self.show_codes();
+        let shown = self.map_points();
+        let mut shown = shown;
+        if let Some(id) = self.preview_marker
+            && !shown.iter().any(|m| m.id == id)
+            && let Some(m) = self.markers.iter().find(|m| m.id == id) {
+            std::sync::Arc::make_mut(&mut shown).push(m.clone());
+        }
         let area = ui.available_rect_before_wrap();
-        let fb = size::FLOAT_BTN;
-        let m = space::MD + fb / 2.0;
-        let spots = [
-            egui::pos2(area.left() + m, area.top() + m),
-            egui::pos2(area.left() + m, area.top() + m + fb + 6.0),
-            egui::pos2(area.right() - m, area.top() + m),
-            egui::pos2(area.right() - m, area.top() + m + fb + 6.0),
-        ];
-        self.map.reserved = spots.iter().map(|c| egui::Rect::from_center_size(*c, vec2(fb + 4.0, fb + 4.0))).collect();
-        let scene = Scene { markers, state: &self.state, route: &route, target: self.target.as_ref(), pose: self.pose.as_ref(), show_codes, style: &self.style };
+        let controls = atlas::Controls::new(area);
+        self.map.reserved = controls.reserved(self.map_note_visible());
+        let preview = self.preview_marker.and_then(|id| self.markers.iter().find(|m| m.id == id));
+        let mut level = self.level();
+        if let Some(m) = preview.or(self.target.as_ref().filter(|_| self.router.locked || self.nav_str("layer").is_empty())) {
+            level = if m.layer == "sewer" {
+                self.map.marker_floor(m, level).map_or(level.max(1), |i| crate::sewer::FLOORS[i].level)
+            } else { 0 };
+        }
+        self.map.level = level;
+        let scene = Scene {
+            markers: &shown, state: &self.state, route: if preview.is_some() { &[] } else { &route },
+            target: preview.or(self.target.as_ref()), pose: if preview.is_some() { None } else { self.pose.as_ref() },
+            show_codes, style: &self.style,
+        };
         let out = self.map.show(ui, &scene);
-        let rect = area;
-        // скруглить углы подложки цветом панели
-        ui.painter().rect_stroke(rect, egui::CornerRadius::same(theme::radius::MD), egui::Stroke::new(5.0, color::SURFACE), egui::StrokeKind::Outside);
-        if let Some(id) = out.clicked {
-            if let Some(m) = self.pool.iter().find(|m| m.id == id).cloned() {
-                self.router.lock(Some(m.clone()));
-                self.target = Some(m);
-            }
+        if let Some(id) = out.clicked
+            && let Some(m) = self.pool.iter().find(|m| m.id == id).cloned() {
+            self.preview_marker = None;
+            self.router.lock(Some(m.clone()));
+            self.target = Some(m);
         }
-        if theme::float_button(ui, spots[0], icon::PLUS, true, false).on_hover_text(t!("Приблизить", "Zoom in")).clicked() {
-            self.map.zoom_by(1.3);
-        }
-        if theme::float_button(ui, spots[1], icon::MINUS, true, false).on_hover_text(t!("Отдалить", "Zoom out")).clicked() {
-            self.map.zoom_by(1.0 / 1.3);
-        }
-        let pose = self.pose.clone();
-        let me = theme::float_button(ui, spots[2], icon::GPS_FIX, pose.is_some(), false)
-            .on_hover_text(if pose.is_some() { t!("Показать меня на карте", "Center on me") } else { t!("Позиция неизвестна", "Position unknown") });
-        if me.clicked() {
-            if let Some(p) = &pose {
-                self.map.focus(p.x, p.y, 0.6);
-            }
-        }
-        let layers_open = egui::Popup::is_id_open(ui.ctx(), egui::Id::unique("map_layers"));
-        let layers = theme::float_button(ui, spots[3], icon::STACK, true, layers_open).on_hover_text(t!("Слой и что показывать на карте", "Layer and what the map shows"));
-        egui::Popup::menu(&layers).id(egui::Id::unique("map_layers")).align(egui::RectAlign::LEFT_START).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-            ui.set_width(260.0);
-            theme::caption(ui, t!("Слой", "Layer"));
-            self.layer_control(ui);
-            ui.add_space(space::XS);
-            theme::caption(ui, t!("На карте", "On the map"));
-            let mut collected = self.show_collected();
-            if theme::switch(ui, &mut collected, t!("Показывать взятые", "Show collected")).changed() {
-                self.set_nav("show_collected", json!(collected));
-            }
-            let mut codes = self.cfg.nav().get("show_codes").and_then(Value::as_bool).unwrap_or(true);
-            if theme::switch(ui, &mut codes, t!("Коды сейфов на карте", "Safe codes on the map")).changed() {
-                self.set_nav("show_codes", json!(codes));
-            }
-            ui.add_space(space::XS);
-            if theme::button_icon(ui, Kind::Ghost, icon::MAP_PIN, t!("Вид точек…", "Marker look…"), Some(ui.available_width())).clicked() {
-                self.tab = Tab::Markers;
-                ui.close();
-            }
-        });
-        // строка состояния: что делает чтение экрана (сообщения — в уведомлении, show_toast)
-        let note = if matches!(self.engine, Engine::On(_)) { self.live.note.clone() } else { String::new() };
-        if !note.is_empty() {
-            let f = theme::regular(font::SMALL);
-            let note = theme::fit_text(ui, &note, f.clone(), rect.width() - 60.0);
-            let g = ui.painter().layout_no_wrap(note, f, color::TEXT);
-            let r = egui::Rect::from_min_size(egui::pos2(rect.left() + space::MD, rect.bottom() - space::MD - 28.0), vec2(g.size().x + 34.0, 28.0));
-            let p = ui.painter();
-            p.rect(r, egui::CornerRadius::same(theme::radius::PILL), color::HEADER.gamma_multiply(0.94), egui::Stroke::new(1.0, color::BORDER_STRONG), egui::StrokeKind::Inside);
-            p.text(egui::pos2(r.left() + 14.0, r.center().y), egui::Align2::CENTER_CENTER, icon::INFO, theme::regular(font::SMALL + 1.0), color::PLAYER);
-            p.galley(egui::pos2(r.left() + 26.0, r.center().y - g.size().y / 2.0), g, color::TEXT);
-        }
-    }
-
-    #[allow(dead_code)]
-    fn placeholder(&self, ui: &mut egui::Ui, title: &str, text: &str) {
-        ui.vertical_centered(|ui| {
-            ui.add_space(ui.available_height() * 0.35);
-            ui.label(RichText::new(title).font(theme::semibold(font::TITLE)));
-            ui.label(theme::muted(text));
-        });
+        self.map_controls(ui, &controls);
     }
 }
 
@@ -1751,78 +1525,7 @@ impl eframe::App for App {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
 
-        let gap = size::GAP as i8;
-        egui::Panel::top("top").show_separator_line(false).exact_size(size::TOPBAR_H)
-            .frame(egui::Frame::new().fill(color::HEADER).inner_margin(egui::Margin::symmetric(space::LG as i8, 0)))
-            .show(ui, |ui| {
-                let r = ui.max_rect();
-                // нижняя граница шапки
-                ui.painter().hline(ui.ctx().content_rect().x_range(), r.bottom() - 0.5, egui::Stroke::new(1.0, color::BORDER));
-                self.top_bar(ui);
-            });
-        self.admin_banner(ui);
-        // колонки уже на узком окне, чтобы карте оставалось место
-        let win = ctx.content_rect().width();
-        let left_w = (win * 0.17).clamp(size::LEFT_W_MIN, size::LEFT_W);
-        let right_w = (win * 0.21).clamp(size::RIGHT_W_MIN, size::RIGHT_W);
-        let side = |left: bool| egui::Frame::new().fill(color::BG).inner_margin(egui::Margin {
-            left: if left { gap } else { 0 }, right: if left { 0 } else { gap }, top: gap, bottom: gap });
-        match self.tab {
-            Tab::Map => {
-                egui::Panel::left("left").show_separator_line(false).exact_size(left_w).resizable(false).frame(side(true))
-                    .show(ui, |ui| {
-                        theme::panel_frame().show(ui, |ui| {
-                            ui.set_min_size(ui.available_size());
-                            self.left_panel(ui);
-                        });
-                    });
-                egui::Panel::right("right").show_separator_line(false).exact_size(right_w).resizable(false).frame(side(false))
-                    .show(ui, |ui| {
-                        theme::panel_frame().show(ui, |ui| {
-                            ui.set_min_size(ui.available_size());
-                            self.right_panel(ui);
-                        });
-                    });
-                egui::CentralPanel::default().frame(egui::Frame::new().fill(color::BG).inner_margin(egui::Margin::same(gap)))
-                    .show(ui, |ui| {
-                        theme::panel_frame().inner_margin(egui::Margin::same(6)).show(ui, |ui| {
-                            ui.set_min_size(ui.available_size());
-                            self.map_panel(ui);
-                        });
-                    });
-            }
-            Tab::Markers => {
-                egui::CentralPanel::default().frame(egui::Frame::new().fill(color::BG).inner_margin(egui::Margin::same(gap)))
-                    .show(ui, |ui| {
-                        theme::panel_frame().inner_margin(egui::Margin::same(space::XL as i8)).show(ui, |ui| {
-                            ui.set_min_size(ui.available_size());
-                            self.markers_tab(ui);
-                        });
-                    });
-            }
-            Tab::Calibration => {
-                egui::CentralPanel::default().frame(egui::Frame::new().fill(color::BG).inner_margin(egui::Margin::same(gap)))
-                    .show(ui, |ui| {
-                        theme::panel_frame().show(ui, |ui| {
-                            ui.set_min_size(ui.available_size());
-                            if self.calib.is_none() {
-                                self.calib = Some(calibration::Calib::new(self));
-                            }
-                            self.calibration_tab(ui);
-                        });
-                    });
-            }
-            Tab::Hotkeys => {
-                egui::CentralPanel::default().frame(egui::Frame::new().fill(color::BG).inner_margin(egui::Margin::same(gap)))
-                    .show(ui, |ui| {
-                        theme::panel_frame().inner_margin(egui::Margin::same(space::XL as i8)).show(ui, |ui| {
-                            ui.set_min_size(ui.available_size());
-                            self.hotkeys_tab(ui);
-                        });
-                    });
-            }
-        }
-
+        self.atlas_window(ui);
         self.show_toast(&ctx);
         self.show_overlays(&ctx);
         self.dialogs(&ctx);
@@ -1853,25 +1556,6 @@ impl eframe::App for App {
         // прозрачный фон нужен окнам-наложениям; главное окно целиком закрашено панелями
         [0.0, 0.0, 0.0, 0.0]
     }
-}
-
-/// Строка следующей остановки в карточке цели: номер, название и расстояние.
-fn next_stop_row(ui: &mut egui::Ui, n: usize, m: &Marker, pose: Option<&PlayerPose>) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), egui::Sense::click());
-    let p = ui.painter();
-    if resp.hovered() {
-        p.rect_filled(rect, theme::radius::XS, theme::tint(color::TARGET, 0.18));
-    }
-    let y = rect.center().y;
-    p.circle_stroke(egui::pos2(rect.left() + 12.0, y), 8.5, egui::Stroke::new(1.0, theme::tint(color::TARGET, 0.6)));
-    p.text(egui::pos2(rect.left() + 12.0, y), egui::Align2::CENTER_CENTER, n.to_string(), theme::semibold(font::SMALL - 1.0), color::TARGET);
-    let f = theme::regular(font::SMALL);
-    let dist = pose.map(|q| format!("{:.0}", m.dist2d(q.x, q.y))).unwrap_or_default();
-    let dw = theme::text_width(ui, &dist, f.clone()) + space::SM;
-    let name = theme::fit_text(ui, &format!("#{} {}", m.id, glossary::type_name(&m.type_en, &m.type_ru)), f.clone(), rect.width() - 28.0 - dw - space::SM);
-    p.text(egui::pos2(rect.left() + 28.0, y), egui::Align2::LEFT_CENTER, name, f.clone(), color::TEXT);
-    p.text(egui::pos2(rect.right() - space::SM, y), egui::Align2::RIGHT_CENTER, dist, f, color::TEXT_MUTED);
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn profile_title(uid: &str) -> String {

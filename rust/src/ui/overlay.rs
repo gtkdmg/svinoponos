@@ -1,7 +1,6 @@
 //! Наложения поверх игры (как overlay.py и minimap_overlay.py):
-//! - «стрелка»: таблетка с шевроном к цели, расстоянием, названием и кодом сейфа;
-//! - «мини-карта»: круг ровно над мини-картой игры, повёрнутый как камера, — полупрозрачная карта,
-//!   точки маршрута, цель и линия к ней; цель за краем — стрелка на ободе.
+//! - «стрелка»: карточка цели с направлением, расстоянием и настраиваемыми подробностями;
+//! - поверх игровой мини-карты — метки и направление к текущей цели.
 //! Оба окна прозрачны для мыши, не берут фокус и сами не попадают в захват экрана.
 //! Показываются только после «Старт» и пока игра в фокусе.
 //!
@@ -9,6 +8,7 @@
 //! позиции и курса приходят туда прямо из потока чтения экрана. Поэтому 60 кадров в секунду при повороте не
 //! заставляют перерисовывать всё главное окно.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -62,10 +62,36 @@ impl ArrowStyle {
     }
 }
 
+pub const ARROW_GROUPS: [&str; 8] = ["chest", "safe", "puzzle", "mail", "shop", "combat", "lore", "other"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArrowDetails {
+    pub enabled: bool,
+    pub name: bool,
+    pub area: bool,
+    pub hint: bool,
+    pub number: bool,
+}
+
+impl ArrowDetails {
+    fn read(cfg: &serde_json::Value, group: &str) -> Self {
+        let fields = &cfg["details"][group];
+        Self {
+            enabled: fields["enabled"].as_bool().unwrap_or(true),
+            name: fields["name"].as_bool().unwrap_or(true),
+            area: fields["area"].as_bool().unwrap_or(true),
+            hint: fields["hint"].as_bool().unwrap_or(true),
+            number: fields["number"].as_bool().unwrap_or(false),
+        }
+    }
+}
+
 /// Внешний вид и место стрелки (раздел «overlay» настроек).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ArrowLook {
     pub style: ArrowStyle,
+    pub chevron: bool,
+    pub details: [ArrowDetails; ARROW_GROUPS.len()],
     pub color: Color32,
     pub scale: f32,
     pub opacity: f32,
@@ -73,7 +99,7 @@ pub struct ArrowLook {
     pub pos: (f32, f32),
 }
 
-pub const ARROW_DEFAULT_COLOR: Color32 = color::TARGET;
+pub const ARROW_DEFAULT_COLOR: Color32 = Color32::from_rgb(255, 137, 177);
 
 impl ArrowLook {
     pub fn from_cfg(cfg: &serde_json::Value) -> ArrowLook {
@@ -91,11 +117,28 @@ impl ArrowLook {
                 (0.5, y / 1080.0)
             }
         };
-        ArrowLook { style, color, scale, opacity, pos: (pos.0.clamp(0.0, 1.0), pos.1.clamp(0.0, 1.0)) }
+        let chevron = cfg["shape"].as_str().map_or(style == ArrowStyle::Chevron, |v| v == "chevron");
+        let details = ARROW_GROUPS.map(|group| ArrowDetails::read(cfg, group));
+        ArrowLook { style, chevron, details, color, scale, opacity, pos: (pos.0.clamp(0.0, 1.0), pos.1.clamp(0.0, 1.0)) }
     }
 
     pub fn write(&self, cfg: &mut serde_json::Value) {
         cfg["style"] = serde_json::json!(self.style.key());
+        cfg["shape"] = serde_json::json!(if self.chevron { "chevron" } else { "pointer" });
+        if !cfg["details"].is_object() {
+            cfg["details"] = serde_json::json!({});
+        }
+        for (group, fields) in ARROW_GROUPS.iter().zip(self.details) {
+            let slot = &mut cfg["details"][*group];
+            if !slot.is_object() {
+                *slot = serde_json::json!({});
+            }
+            slot["enabled"] = fields.enabled.into();
+            slot["name"] = fields.name.into();
+            slot["area"] = fields.area.into();
+            slot["hint"] = fields.hint.into();
+            slot["number"] = fields.number.into();
+        }
         cfg["color"] = serde_json::json!(to_hex(self.color));
         cfg["scale"] = serde_json::json!((self.scale * 100.0).round() / 100.0);
         cfg["opacity"] = serde_json::json!((self.opacity * 100.0).round() / 100.0);
@@ -107,6 +150,25 @@ impl ArrowLook {
     pub fn size(&self) -> egui::Vec2 {
         let (w, h) = self.style.base();
         vec2((w * self.scale).ceil(), (h * self.scale).ceil())
+    }
+
+    fn fields(&self, info: &ArrowInfo) -> ArrowDetails {
+        let i = ARROW_GROUPS.iter().position(|group| *group == info.group)
+            .unwrap_or(ARROW_GROUPS.len() - 1);
+        self.details[i]
+    }
+
+    /// Старый размер используется для миграции привязки. Для карточки оставляем
+    /// место под текст, а при отключённых подробностях — только под расстояние.
+    pub fn size_for(&self, info: &ArrowInfo) -> egui::Vec2 {
+        if self.style != ArrowStyle::Full || info.angle.is_none() || !info.paused.is_empty() {
+            return self.size();
+        }
+        let f = self.fields(info);
+        if !f.enabled || !(f.name || f.area || f.hint || f.number || !info.code.is_empty()) {
+            return vec2(176.0, 56.0) * self.scale;
+        }
+        vec2(320.0, 94.0) * self.scale
     }
 }
 
@@ -134,9 +196,42 @@ pub struct ArrowInfo {
     pub stale: bool,
     pub distance: String,
     pub title: String,
+    pub group: String,
+    pub area: String,
+    pub number: String,
+    pub hint: String,
     pub badge: String,
     pub code: String,
     pub paused: String,
+}
+
+impl ArrowInfo {
+    pub fn for_marker(m: &Marker, show_code: bool) -> Self {
+        let group = match m.type_id {
+            121 | 122 => "shop".to_string(),
+            _ => glossary::group_of(m.type_id),
+        };
+        let mut hint = m.hint.split_whitespace().collect::<Vec<_>>().join(" ");
+        if let Some(code) = m.code.as_deref().filter(|s| !s.is_empty()) {
+            // Если показ кодов выключен, не выдаём их через исходную подсказку.
+            if hint == code || !show_code && hint.contains(code) {
+                hint.clear();
+            }
+        }
+        let area = if m.district.is_empty() {
+            m.layer_name()
+        } else {
+            format!("{} · {}", glossary::district_name(&m.district), m.layer_name())
+        };
+        Self {
+            title: glossary::type_name(&m.type_en, &m.type_ru),
+            number: format!("#{}", m.id),
+            badge: glossary::place_badge_name(&m.hint, &m.layer),
+            code: if show_code { m.code.clone().unwrap_or_default() } else { String::new() },
+            group, area, hint,
+            ..Self::default()
+        }
+    }
 }
 
 /// Как часто перерисовывать наложения: быстрый поворот или полёт, спокойный шаг; стоя — только по новому замеру.
@@ -145,17 +240,73 @@ const FRAME_SLOW: Duration = Duration::from_millis(33);
 /// Скорость картинки (пикселей мини-карты в секунду), с которой нужны частые кадры.
 const FAST_PX: f64 = 40.0;
 
+/// Угол настоящей мини-карты. Пружина стрелки при резком развороте отстаёт
+/// от компаса. Меткам сразу отдаём новый угол, а между замерами учитываем
+/// только короткое продолжение равномерного поворота.
+#[derive(Default)]
+struct MarkerHeading {
+    last: Option<(f64, f64)>,
+    speed: f64,
+    lead: f64,
+}
+
+impl MarkerHeading {
+    fn measure(&mut self, h: f64, at: f64) {
+        if let Some((prev, time)) = self.last {
+            let dt = at - time;
+            if dt < 0.0 || (dt == 0.0 && prev == h) {
+                return;
+            }
+            let turn = shortest_turn(prev, h);
+            let speed = if dt > 0.001 && dt <= 0.12 && (1.0..40.0).contains(&turn.abs()) {
+                turn / dt
+            } else {
+                0.0
+            };
+            self.lead = if (speed - self.speed).abs() <= 0.5 * speed.abs() { speed } else { 0.0 };
+            self.speed = speed;
+        }
+        self.last = Some((h, at));
+    }
+
+    fn angle(&self, now: f64) -> f64 {
+        let Some((h, at)) = self.last else { return 0.0 };
+        let age = (now - at).max(0.0);
+        let lead = (self.lead * age.min(0.04)).clamp(-8.0, 8.0);
+        // Если следующего кадра нет, не сохраняем упреждение.
+        (h + lead * ((0.10 - age) / 0.05).clamp(0.0, 1.0)).rem_euclid(360.0)
+    }
+}
+
 /// Где игрок и куда смотрит — с предсказанием между замерами (см. track).
 struct Smooth {
     x: Track,
     y: Track,
     heading: Track,
+    marker_heading: MarkerHeading,
+    zoom: f32,
     fix_at: Option<Instant>,
 }
 
 impl Default for Smooth {
     fn default() -> Self {
-        Smooth { x: Track::position(), y: Track::position(), heading: Track::heading(), fix_at: None }
+        Smooth { x: Track::position(), y: Track::position(), heading: Track::heading(),
+                 marker_heading: MarkerHeading::default(), zoom: 1.0, fix_at: None }
+    }
+}
+
+impl Smooth {
+    fn measure_heading(&mut self, h: f64, at: f64) {
+        self.heading.measure(h, at);
+        self.marker_heading.measure(h, at);
+    }
+
+    fn fresh(&self, now: Instant) -> bool {
+        self.fix_at.is_some_and(|at| now.saturating_duration_since(at) <= Duration::from_secs(2))
+    }
+
+    fn ready(&self, now: Instant) -> bool {
+        self.fresh(now) && self.x.ready() && self.heading.ready()
     }
 }
 
@@ -179,6 +330,7 @@ struct MapShow {
 pub struct Stage {
     epoch: Instant,
     mm: Smooth,
+    floor: Option<usize>,
     /// направление на цель меняется медленно и сглаживается отдельно от поворота камеры
     bearing: Option<f64>,
     arrow_angle: f64,
@@ -213,6 +365,11 @@ impl Stage {
         (self.mm.x.step(now), self.mm.y.step(now), self.mm.heading.step(now))
     }
 
+    fn marker_pose(&mut self, now: f64) -> (f64, f64, f64) {
+        let (x, y, _) = self.advance(now);
+        (x, y, self.mm.marker_heading.angle(now))
+    }
+
     /// Угол стрелки на экране для кадра сейчас.
     fn arrow_step(&mut self) -> f64 {
         let dt = self.arrow_drawn.elapsed().as_secs_f64().min(0.25);
@@ -244,24 +401,48 @@ fn lock(m: &Mutex<Stage>) -> MutexGuard<'_, Stage> {
 }
 
 impl Feed {
-    /// Привязка по улицам; `captured` — когда снят кадр мини-карты.
-    pub fn pose(&self, ctx: &egui::Context, x: f64, y: f64, heading: Option<f64>, captured: Instant) {
+    /// Пока открыта M или идёт загрузка, точки старой позиции недействительны.
+    pub fn hide_minimap(&self, ctx: &egui::Context) {
         let mut g = lock(&self.0);
+        g.mm.fix_at = None;
+        g.map = None;
+        drop(g);
+        ctx.request_repaint_of(mm_id());
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+
+    /// Привязка по мини-карте. Время относится к кадру, а не к окончанию поиска.
+    pub fn pose(&self, ctx: &egui::Context, pose: &crate::navigation::PlayerPose, captured: Instant) {
+        let mut g = lock(&self.0);
+        // При смене этажа, масштаба или после загрузки не переносим на
+        // первый кадр скорость и список меток с прежней мини-карты.
+        let reset = pose.floor != g.floor || pose.minimap_zoom != g.mm.zoom || !g.mm.fresh(captured);
+        if reset {
+            g.floor = pose.floor;
+            g.mm = Smooth::default();
+            g.mm.zoom = pose.minimap_zoom;
+            g.bearing = None;
+            g.map = None;
+            g.arrow = None;
+        }
         let at = g.secs(captured);
-        g.mm.x.measure(x, at);
-        g.mm.y.measure(y, at);
-        g.mm.fix_at = Some(Instant::now());
-        if let Some(h) = heading {
-            g.mm.heading.measure(h, at);
+        g.mm.x.measure(pose.x, at);
+        g.mm.y.measure(pose.y, at);
+        g.mm.fix_at = Some(captured);
+        if let Some(h) = pose.heading {
+            g.mm.measure_heading(h, at);
         }
         self.wake(ctx, g);
+        if reset {
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
     }
 
     /// Курс по кольцу компаса — приходит каждый кадр.
     pub fn heading(&self, ctx: &egui::Context, h: f64, captured: Instant) {
         let mut g = lock(&self.0);
         let at = g.secs(captured);
-        g.mm.heading.measure(h, at);
+        g.mm.measure_heading(h, at);
         self.wake(ctx, g);
     }
 
@@ -305,44 +486,39 @@ pub struct Overlays {
 impl Default for Overlays {
     fn default() -> Self {
         let now = Instant::now();
-        let stage = Stage { epoch: now, mm: Smooth::default(), bearing: None, arrow_angle: 0.0, arrow_drawn: now, arrow: None, map: None, asleep: [false; 2] };
+        let stage = Stage { epoch: now, mm: Smooth::default(), floor: None, bearing: None, arrow_angle: 0.0, arrow_drawn: now, arrow: None, map: None, asleep: [false; 2] };
         Overlays { stage: Arc::new(Mutex::new(stage)), protected: vec![], arrow_at: None, mm_at: None, hwnds: vec![], arrow_applied: None }
     }
 }
 
 /// То же, что MinimapScene, но во владении: живёт между кадрами главного окна.
 pub struct SceneData {
+    pub minimap_zoom: f32,
+    pub show_target_line: bool,
     pub markers: Arc<Vec<Marker>>,
-    pub collected: Arc<Vec<Marker>>,
+    pub state: Arc<HashMap<i64, String>>,
     pub target: Option<Marker>,
-    pub show_codes: bool,
-    pub map_tex: Option<egui::TextureId>,
-    pub map_size: (f64, f64),
-    pub map_opacity: f32,
+    pub floor: Option<usize>,
+    /// Центр и радиус мини-карты в пикселях окна игры при 1920×1080.
     pub circle: (f64, f64, f64),
     pub style: super::markerstyle::MarkerStyle,
 }
 
 impl SceneData {
-    fn view(&self) -> MinimapScene<'_> {
-        MinimapScene { markers: &self.markers, collected: &self.collected, target: self.target.as_ref(), show_codes: self.show_codes, map_tex: self.map_tex,
-                       map_size: self.map_size, map_opacity: self.map_opacity, circle: self.circle, style: &self.style }
+    pub(super) fn view(&self) -> MinimapScene<'_> {
+        MinimapScene {
+            markers: &self.markers, state: &self.state, target: self.target.as_ref(),
+            show_target_line: self.show_target_line, style: &self.style,
+        }
     }
 }
 
 /// Данные для круга над мини-картой.
 pub struct MinimapScene<'a> {
     pub markers: &'a [Marker],
-    /// уже взятые точки (пусто, если «Показывать взятые» выключено) — рисуются бледно
-    pub collected: &'a [Marker],
+    pub state: &'a HashMap<i64, String>,
     pub target: Option<&'a Marker>,
-    pub show_codes: bool,
-    pub map_tex: Option<egui::TextureId>,
-    /// размер карты (ед. карты), на которую натянута подложка map_tex
-    pub map_size: (f64, f64),
-    pub map_opacity: f32,
-    /// центр и радиус круга мини-карты в пикселях окна игры при 1920×1080
-    pub circle: (f64, f64, f64),
+    pub show_target_line: bool,
     pub style: &'a super::markerstyle::MarkerStyle,
 }
 
@@ -389,14 +565,18 @@ impl Overlays {
         let ppp = ctx.pixels_per_point();
         let scale = game.map_or(1.0, |g| (g.w as f32 / 1920.0).min(g.h as f32 / 1080.0));
         let arrow = arrow.zip(game).map(|((info, cfg), game)| {
-            let look = ArrowLook::from_cfg(cfg);
-            let sz = look.size() * ppp;
+            let mut look = ArrowLook::from_cfg(cfg);
+            let px = look.size_for(&info) * ppp;
+            // Ограничиваем только видимый размер, сохраняя пользовательский масштаб.
+            let win = vec2(game.w.max(1) as f32, game.h.max(1) as f32);
+            look.scale *= (win.x / px.x).min(win.y / px.y).min(1.0);
+            let sz = (look.size_for(&info) * ppp).min(win);
             let gx = game.x as f32 + game.w as f32 * look.pos.0 - sz.x / 2.0;
             let gy = game.y as f32 + game.h as f32 * look.pos.1 - sz.y / 2.0;
             // целиком внутри окна игры
-            let x = gx.clamp(game.x as f32, (game.x + game.w) as f32 - sz.x);
-            let y = gy.clamp(game.y as f32, (game.y + game.h) as f32 - sz.y);
-            self.arrow_at = Some(egui::Rect::from_min_size(pos2(x / ppp, y / ppp), look.size()));
+            let x = gx.clamp(game.x as f32, game.x as f32 + (win.x - sz.x).max(0.0));
+            let y = gy.clamp(game.y as f32, game.y as f32 + (win.y - sz.y).max(0.0));
+            self.arrow_at = Some(egui::Rect::from_min_size(pos2(x / ppp, y / ppp), sz / ppp));
             ArrowShow { info, look, smoothing: cfg["smoothing"].as_f64().unwrap_or(0.25).clamp(0.01, 1.0) }
         });
         // круг над мини-картой
@@ -407,12 +587,13 @@ impl Overlays {
             let x = game.x as f32 + cx as f32 * scale - size / 2.0;
             let y = game.y as f32 + cy as f32 * scale - size / 2.0;
             self.mm_at = Some(egui::Rect::from_min_size(pos2(x / ppp, y / ppp), vec2(size / ppp, size / ppp)));
-            let k = MAP_PER_PX as f64 / scale as f64; // ед. карты на экранный пиксель
+            let k = MAP_PER_PX as f64 / (scale * scene.minimap_zoom) as f64; // ед. карты на экранный пиксель
             MapShow { scene, k: k * ppp as f64, r: radius / ppp }
         });
         let (arrow_on, map_on, repaint) = {
             let mut g = lock(&self.stage);
-            let ready = g.mm.x.ready() && g.mm.heading.ready();
+            let ready = g.mm.ready(Instant::now());
+            let map = map.filter(|m| m.scene.floor == g.floor && m.scene.minimap_zoom == g.mm.zoom);
             (g.arrow, g.map) = (arrow, map);
             // спящие окна всё же обновляем вместе с главным: расстояние, цель, точки
             (g.arrow.is_some(), g.map.is_some() && ready, std::mem::take(&mut g.asleep))
@@ -472,12 +653,11 @@ fn draw_minimap(ui: &mut egui::Ui, stage: &Mutex<Stage>) {
     let t = Instant::now();
     let mut g = lock(stage);
     let now = g.secs(t);
-    let (x, y, h) = g.advance(now);
-    let ready = g.mm.x.ready() && g.mm.heading.ready();
-    let stale = g.mm.fix_at.is_none_or(|t| t.elapsed().as_secs_f64() > 2.0);
+    let (x, y, h) = g.marker_pose(now);
+    let ready = g.mm.ready(t);
     egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
         if let Some(m) = g.map.as_ref().filter(|_| ready) {
-            paint_minimap(ui, &m.scene.view(), x, y, h, m.k, m.r, stale);
+            paint_minimap(ui, &m.scene.view(), x, y, h, m.k, m.r);
         }
     });
     let shown = g.map.is_some() && ready;
@@ -499,173 +679,454 @@ fn overlay_builder(title: &str, at: egui::Rect) -> ViewportBuilder {
         .with_window_level(egui::WindowLevel::AlwaysOnTop)
 }
 
-/// Стрелка к цели в выбранном стиле; рисуется от левого верхнего угла `ui`, размер — `look.size()`.
+/// Угол в градусах по часовой стрелке от вертикали. Для карточки и игрового окна
+/// применяется одна и та же геометрия, включая обводку на контрастном фоне.
+pub fn paint_pointer(p: &egui::Painter, center: Pos2, size: f32, angle: f64, look: &ArrowLook) {
+    let (sn, cs) = (angle as f32).to_radians().sin_cos();
+    let rot = |x: f32, y: f32| center + vec2(x * cs - y * sn, x * sn + y * cs) * size;
+    let points = if look.chevron {
+        vec![rot(0., -0.39), rot(0.42, 0.06), rot(0.28, 0.24),
+             rot(0., -0.045), rot(-0.28, 0.24), rot(-0.42, 0.06)]
+    } else {
+        vec![rot(0., -0.46), rot(0.36, 0.33), rot(0., 0.18), rot(-0.36, 0.33)]
+    };
+    let thickness = (size * 0.055).max(1.0);
+    let alpha = |c: Color32| c.gamma_multiply(look.opacity);
+    p.add(Shape::closed_line(points.clone(), Stroke::new(thickness * 1.8, alpha(Color32::from_black_alpha(140)))));
+    let mut mesh = egui::Mesh::default();
+    for v in &points {
+        mesh.colored_vertex(*v, alpha(look.color));
+    }
+    if look.chevron {
+        mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 5]);
+    } else {
+        mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+    }
+    p.add(Shape::mesh(mesh));
+    p.add(Shape::closed_line(points, Stroke::new(thickness, alpha(Color32::WHITE))));
+}
+
+fn draw_detail(ui: &egui::Ui, at: Pos2, text: &str, width: f32, font: egui::FontId, ink: Color32) {
+    // Исходный текст импортированных подсказок иногда занимает несколько абзацев.
+    let short: String = text.chars().take(64).collect();
+    let shown = theme::fit_text(ui, &short, font.clone(), width);
+    ui.painter().text(at, egui::Align2::LEFT_CENTER, shown, font, ink);
+}
+
+fn paint_details(ui: &egui::Ui, info: &ArrowInfo, look: &ArrowLook, origin: Pos2) {
+    let prefs = look.fields(info);
+    let s = look.scale;
+    let a = |c: Color32| c.gamma_multiply(look.opacity);
+    let name = prefs.name && !info.title.is_empty();
+    let mut meta = vec![];
+    if prefs.area && !info.area.is_empty() { meta.push(info.area.as_str()); }
+    if prefs.number && !info.number.is_empty() { meta.push(info.number.as_str()); }
+    let location = meta.join(" · ");
+    let mut hints = vec![];
+    if !info.code.is_empty() {
+        hints.push(crate::tf!("Код {}", "Code {}", info.code));
+    }
+    if prefs.hint {
+        if !info.badge.is_empty() && !info.hint.contains(&info.badge) {
+            hints.push(info.badge.clone());
+        }
+        if !info.hint.is_empty() && (info.code.is_empty() || !info.hint.contains(&info.code)) {
+            hints.push(info.hint.clone());
+        }
+    }
+    let hint = hints.join(" · ");
+    let lines = u8::from(name) + u8::from(!location.is_empty()) + u8::from(!hint.is_empty());
+    let mut y = 47.0 - (lines as f32 - 1.0) * 11.5;
+    if name {
+        let mut painter = ui.painter().clone();
+        painter.set_opacity(look.opacity);
+        super::map::paint_badge(&painter, origin + vec2(27.0, y) * s, 26.0 * s, &info.group);
+        draw_detail(ui, origin + vec2(47.0, y) * s, &info.title, 182.0*s, theme::semibold(14.0*s), a(color::TEXT));
+        y += 24.0;
+    }
+    if !location.is_empty() {
+        draw_detail(ui, origin + vec2(15.0, y)*s, &location, 214.0*s, theme::regular(12.0*s), a(Color32::from_rgb(202,194,211)));
+        y += 22.0;
+    }
+    if !hint.is_empty() {
+        let ink = if !info.code.is_empty() { look.color } else { color::TEXT };
+        draw_detail(ui, origin + vec2(15.0, y)*s, &hint, 214.0*s, theme::regular(13.0*s), a(ink));
+    }
+}
+
+/// Стрелка к цели в выбранном стиле, от левого верхнего угла ui.
 pub fn paint_arrow(ui: &mut egui::Ui, info: &ArrowInfo, angle: f64, look: &ArrowLook) {
     let o = ui.max_rect().min;
     let s = look.scale;
     let p = ui.painter();
     let a = |c: Color32| c.gamma_multiply(look.opacity);
-    let size = look.size();
+    let size = look.size_for(info);
     let live = info.has_heading && !info.stale;
     let col = if live { look.color } else { color::TEXT_MUTED };
+    let pointer_look = ArrowLook { color: col, ..*look };
     let no_target = !info.paused.is_empty() || info.angle.is_none();
-    let note = if info.paused.is_empty() { crate::t!("Нет цели", "No target").to_string() } else { info.paused.clone() };
+    let note = if info.paused.is_empty() { crate::t!("Нет цели", "No target") } else { &info.paused };
     let dist = format!("{}{}", if info.stale { "≈ " } else { "" }, info.distance);
-    // шеврон с тёмной обводкой: центр, радиус
-    let chevron = |c: Pos2, rr: f32, fill: Color32, outline: f32| {
-        let (sn, cs) = (angle as f32).to_radians().sin_cos();
-        let rot = |x: f32, y: f32| c + vec2(x * cs - y * sn, x * sn + y * cs);
-        let pts = vec![rot(0.0, -rr), rot(rr * 0.66, rr * 0.62), rot(0.0, rr * 0.26), rot(-rr * 0.66, rr * 0.62)];
-        // невыпуклый шеврон — двумя треугольниками
-        p.add(Shape::convex_polygon(vec![pts[0], pts[1], pts[2]], fill, Stroke::NONE));
-        p.add(Shape::convex_polygon(vec![pts[0], pts[2], pts[3]], fill, Stroke::NONE));
-        p.add(Shape::closed_line(pts, Stroke::new(outline, a(Color32::from_black_alpha(190)))));
+    let shadow_text = |at: Pos2, text: &str, font: egui::FontId| {
+        for d in [vec2(1.5, 1.5), vec2(-1.0, 1.0), vec2(1.0, -1.0)] {
+            p.text(at + d*s, egui::Align2::CENTER_CENTER, text, font.clone(), a(Color32::from_black_alpha(200)));
+        }
+        p.text(at, egui::Align2::CENTER_CENTER, text, font, a(color::TEXT));
     };
-    match look.style {
-        ArrowStyle::Full | ArrowStyle::Compact => {
-            let rect = egui::Rect::from_min_size(o, size).shrink(1.0);
-            let h = size.y;
-            p.rect(rect, egui::CornerRadius::same((h / 2.0).min(127.0) as u8), a(color::HEADER.gamma_multiply(0.88)),
-                   Stroke::new(1.0, a(look.color.gamma_multiply(0.5))), egui::StrokeKind::Inside);
-            if no_target {
-                p.text(rect.center(), egui::Align2::CENTER_CENTER, note, theme::regular(13.0 * s), a(color::TEXT_MUTED));
-                return;
-            }
-            let c = o + vec2(h / 2.0, h / 2.0);
-            let rr = h / 2.0 - 8.0 * s;
-            p.circle_filled(c, rr, a(col.gamma_multiply(0.16)));
-            chevron(c, rr - 4.0 * s, a(col), 1.2 * s);
-            let x0 = h + 2.0 * s;
-            if look.style == ArrowStyle::Compact {
-                p.text(o + vec2(x0, h / 2.0), egui::Align2::LEFT_CENTER, dist, theme::semibold(21.0 * s), a(color::TEXT));
-                return;
-            }
-            let right = size.x - 16.0 * s;
-            p.text(o + vec2(x0, 21.0 * s), egui::Align2::LEFT_CENTER, dist, theme::semibold(22.0 * s), a(color::TEXT));
-            if !info.code.is_empty() {
-                let g = p.layout_no_wrap(info.code.clone(), egui::FontId::monospace(14.0 * s), look.color);
-                let cw = g.size().x + 14.0 * s;
-                let chip = egui::Rect::from_min_size(o + vec2(right - cw, 11.0 * s), vec2(cw, 20.0 * s));
-                p.rect_filled(chip, 7.0 * s, a(look.color.gamma_multiply(0.2)));
-                p.galley(chip.center() - g.size() / 2.0, g, a(look.color));
-            }
-            let line = if info.badge.is_empty() { info.title.clone() } else { format!("{}  ·  {}", info.badge, info.title) };
-            let fnt = theme::semibold(12.0 * s);
-            let line = theme::fit_text(ui, &line, fnt.clone(), right - x0);
-            p.text(o + vec2(x0, 45.0 * s), egui::Align2::LEFT_CENTER, line, fnt, a(if info.stale { color::TEXT_MUTED } else { look.color }));
+    if look.style == ArrowStyle::Chevron {
+        if no_target {
+            let text = theme::fit_text(ui, note, theme::semibold(13.0*s), size.x-4.0*s);
+            shadow_text(o + size/2.0, &text, theme::semibold(13.0*s));
+        } else {
+            paint_pointer(p, o + vec2(size.x/2.0, 44.0*s), 80.0*s, angle, &pointer_look);
+            let font = theme::shrink_font(ui, &dist, theme::semibold(20.0*s), size.x-4.0*s, 10.0*s);
+            shadow_text(o + vec2(size.x/2.0, 100.0*s), &dist, font);
         }
-        ArrowStyle::Chevron => {
-            let c = o + vec2(size.x / 2.0, 44.0 * s);
-            // текст с тенью — читается на любом фоне
-            let shadow_text = |at: Pos2, t: &str, f: egui::FontId, ink: Color32| {
-                for d in [vec2(1.5, 1.5), vec2(-1.0, 1.0), vec2(1.0, -1.0)] {
-                    p.text(at + d * s, egui::Align2::CENTER_CENTER, t, f.clone(), a(Color32::from_black_alpha(200)));
-                }
-                p.text(at, egui::Align2::CENTER_CENTER, t, f, a(ink));
-            };
-            if no_target {
-                shadow_text(o + size / 2.0, &note, theme::semibold(13.0 * s), color::TEXT_MUTED);
-                return;
-            }
-            chevron(c, 38.0 * s, a(col), 2.4 * s);
-            shadow_text(o + vec2(size.x / 2.0, 100.0 * s), &dist, theme::semibold(20.0 * s), color::TEXT);
-        }
+        return;
+    }
+    let rect = egui::Rect::from_min_size(o, size).shrink(1.0);
+    p.rect(rect, 14.0*s, a(Color32::from_rgb(25, 22, 33)),
+           Stroke::new(1.0, a(Color32::from_white_alpha(48))), egui::StrokeKind::Inside);
+    if no_target {
+        let font = theme::regular(13.0*s);
+        let line = theme::fit_text(ui, note, font.clone(), rect.width() - 18.0*s);
+        p.text(rect.center(), egui::Align2::CENTER_CENTER, line, font, a(color::TEXT_MUTED));
+    } else if size.x < 250.0*s {
+        paint_pointer(p, o + vec2(30.0, 28.0)*s, 42.0*s, angle, &pointer_look);
+        let f = theme::shrink_font(ui, &dist, theme::semibold(20.0*s), 105.0*s, 11.0*s);
+        p.text(o + vec2(60.0, 28.0)*s, egui::Align2::LEFT_CENTER, dist, f, a(color::TEXT));
+    } else {
+        paint_details(ui, info, look, o);
+        p.line_segment([o + vec2(238., 14.)*s, o + vec2(238., 80.)*s], Stroke::new(s, a(Color32::from_white_alpha(40))));
+        paint_pointer(p, o + vec2(278.0, 35.0)*s, 46.0*s, angle, &pointer_look);
+        let f = theme::shrink_font(ui, &dist, theme::semibold(15.0*s), 74.0*s, 9.0*s);
+        p.text(o + vec2(278., 70.)*s, egui::Align2::CENTER_CENTER, dist, f, a(col));
     }
 }
 
-pub fn paint_minimap(ui: &mut egui::Ui, scene: &MinimapScene, px: f64, py: f64, heading: f64, k: f64, r: f32, stale: bool) {
+/// Карту, обод и указатель игрока уже выводит игра.
+pub fn paint_minimap(ui: &mut egui::Ui, scene: &MinimapScene, px: f64, py: f64, heading: f64, k: f64, r: f32) {
     let c = ui.max_rect().center();
     let p = ui.painter();
     let (sn, cs) = (-heading).to_radians().sin_cos();
-    // экран → карта и обратно (карта повёрнута на −курс, масштаб 1/k)
-    let to_screen = |mx: f64, my: f64| -> Pos2 {
-        let (dx, dy) = ((mx - px) / k, (my - py) / k);
-        c + vec2((dx * cs - dy * sn) as f32, (dx * sn + dy * cs) as f32)
-    };
-    let to_map = |q: Pos2| -> (f64, f64) {
-        let (dx, dy) = ((q.x - c.x) as f64, (q.y - c.y) as f64);
-        // обратный поворот
-        (px + (dx * cs + dy * sn) * k, py + (-dx * sn + dy * cs) * k)
-    };
-    // подложка: веер треугольников по кругу — заодно и обрезка по кругу
-    if let (Some(tex), true) = (scene.map_tex, scene.map_opacity > 0.0) {
-        let tint = Color32::WHITE.gamma_multiply(scene.map_opacity * if stale { 0.4 } else { 1.0 });
-        let mut mesh = egui::Mesh::with_texture(tex);
-        let n = 72;
-        let uv = |q: Pos2| {
-            let (mx, my) = to_map(q);
-            pos2((mx / scene.map_size.0) as f32, (my / scene.map_size.1) as f32)
-        };
-        mesh.colored_vertex(c, tint);
-        mesh.vertices[0].uv = uv(c);
-        for i in 0..=n {
-            let t = i as f32 / n as f32 * std::f32::consts::TAU;
-            let q = c + vec2(t.cos(), t.sin()) * r;
-            mesh.vertices.push(egui::epaint::Vertex { pos: q, uv: uv(q), color: tint });
-            if i > 0 {
-                mesh.add_triangle(0, i as u32, i as u32 + 1);
+    let reach = r as f64 * k;
+    // Пунктир лежит под всеми значками, включая попутные точки.
+    let route = scene.target.filter(|_| scene.show_target_line).map(|_| p.add(Shape::Noop));
+    let draw = |m: &Marker, target: bool, collected_pass: bool| {
+        let (dx, dy) = (m.x - px, m.y - py);
+        if !target && (dx.abs() > reach || dy.abs() > reach) {
+            return;
+        }
+        let state = scene.state.get(&m.id).map(String::as_str).unwrap_or("remaining");
+        let collected = state == "collected";
+        if !target && collected != collected_pass {
+            return;
+        }
+        let mut q = c + vec2(((dx * cs - dy * sn) / k) as f32, ((dx * sn + dy * cs) / k) as f32);
+        let size = scene.style.size;
+        let side = if collected { (13.0 * size).max(10.0) } else { (15.0 * size).max(12.0) };
+        let radius = if scene.style.icons { side / 2.0 } else if collected { 3.4 * size } else { 4.2 * size };
+        let halo = (radius + 2.0).max(8.0);
+        // Не перекрываем деления компаса, в том числе при увеличенных значках.
+        let extent = if target { halo + 1.3 } else { radius + 1.0 };
+        let distance = q.distance(c);
+        let mut end = q;
+        if distance + extent > r {
+            if !target || r <= extent + 8.0 {
+                return;
             }
+            let dir = (q - c).normalized();
+            let tip = c + dir * (r - 1.);
+            let base = tip - dir * 6.;
+            let wing = dir.rot90() * 4.;
+            p.add(Shape::convex_polygon(vec![tip, base + wing, base - wing], color::TARGET, Stroke::NONE));
+            q = c + dir * (r - extent - 8.);
+            end = base;
         }
-        p.add(Shape::mesh(mesh));
-    }
-    let reach = r as f64 * k * 1.05;
-    let faded = super::markerstyle::dim_for("collected", false);
-    for m in scene.collected {
-        if (m.x - px).abs() > reach || (m.y - py).abs() > reach {
-            continue;
+        if target && distance > halo && let Some(index) = route {
+            p.set(index, Shape::dashed_line(&[c, end], Stroke::new(2.2, color::TARGET), 6., 4.));
         }
-        let q = to_screen(m.x, m.y);
-        if q.distance(c) > r - 3.0 {
-            continue;
-        }
-        let col = scene.style.color(&glossary::group_of(m.type_id));
         if scene.style.icons {
-            let side = (13.0 * scene.style.size).max(10.0);
-            super::markerstyle::draw_icon_dim(p, q, side, m.type_id, col, None, faded);
+            super::map::paint_symbol(p, q, side, m, scene.style, state, false);
         } else {
-            p.circle(q, 3.4 * scene.style.size, super::markerstyle::dim(col, faded), Stroke::new(1.2, Color32::from_black_alpha(200)));
+            super::map::paint_dot(p, q, radius, m, scene.style, state);
         }
-    }
-    for m in scene.markers {
-        if (m.x - px).abs() > reach || (m.y - py).abs() > reach {
-            continue;
+        if target {
+            p.circle_stroke(q, halo, Stroke::new(2.0, color::TARGET));
         }
-        let q = to_screen(m.x, m.y);
-        if q.distance(c) > r - 3.0 {
-            continue;
-        }
-        let col = scene.style.color(&glossary::group_of(m.type_id));
-        let off = if scene.style.icons {
-            let side = (15.0 * scene.style.size).max(12.0);
-            super::markerstyle::draw_icon(p, q, side, m.type_id, col, None);
-            side / 2.0 + 2.0
-        } else {
-            let rr = 4.2 * scene.style.size;
-            p.circle(q, rr, col, Stroke::new(1.5, Color32::from_black_alpha(220)));
-            rr + 2.0
-        };
-        if scene.show_codes {
-            if let Some(code) = &m.code {
-                p.text(q + vec2(off, -off + 1.0), egui::Align2::LEFT_BOTTOM, code, theme::semibold(10.0), color::TARGET);
+    };
+    // Сначала взятые, чтобы их галочки не закрывали доступные точки.
+    for collected in [true, false] {
+        for m in scene.markers {
+            if scene.target.is_none_or(|t| t.id != m.id) {
+                draw(m, false, collected);
             }
         }
     }
     if let Some(t) = scene.target {
-        let q = to_screen(t.x, t.y);
-        let d = q.distance(c);
-        if d <= r - 8.0 {
-            p.add(Shape::dashed_line(&[c, q], Stroke::new(2.2, color::TARGET), 6.0, 4.0));
-            p.circle_stroke(q, 9.0, Stroke::new(2.6, color::TARGET));
-        } else {
-            let u = (q - c) / d;
-            let edge = c + u * (r - 10.0);
-            p.add(Shape::dashed_line(&[c, edge], Stroke::new(2.2, color::TARGET), 6.0, 4.0));
-            let ang = u.x.atan2(-u.y);
-            let (s2, c2) = ang.sin_cos();
-            let rot = |x: f32, y: f32| edge + vec2(x * c2 - y * s2, x * s2 + y * c2);
-            p.add(Shape::convex_polygon(vec![rot(0.0, -9.0), rot(7.0, 5.0), rot(-7.0, 5.0)], color::TARGET,
-                                        Stroke::new(1.5, Color32::from_black_alpha(220))));
+        draw(t, true, false);
+    }
+}
+
+#[cfg(test)]
+mod details_tests {
+    use super::*;
+
+    #[test]
+    fn per_category_details_roundtrip_with_legacy_options() {
+        let mut cfg = serde_json::json!({"smoothing": 0.4, "style": "full", "enabled": false});
+        let mut look = ArrowLook::from_cfg(&cfg);
+        let chest = ArrowInfo { angle: Some(42.), group: "chest".into(), title: "Chest".into(), ..Default::default() };
+        let puzzle = ArrowInfo { angle: Some(42.), group: "puzzle".into(), title: "Puzzle".into(), ..Default::default() };
+        look.details[0].enabled=false;
+        look.details[0].number=true;
+        look.chevron=true;
+        look.write(&mut cfg);
+        let read=ArrowLook::from_cfg(&cfg);
+        assert!(read.chevron);
+        assert!(read.fields(&chest).number);
+        assert!(!read.fields(&puzzle).number);
+        assert!(read.size_for(&chest).x < read.size_for(&puzzle).x);
+        assert_eq!(cfg["smoothing"],0.4);
+        assert_eq!(cfg["enabled"],false);
+    }
+}
+
+#[cfg(test)]
+mod minimap_tests {
+    use super::*;
+
+    fn rendered(markers: &[Marker], target: Option<&Marker>, heading: f64, k: f64) -> Vec<Shape> {
+        styled(markers, target, heading, k, &HashMap::new(), "circles", true)
+    }
+
+    fn styled(markers: &[Marker], target: Option<&Marker>, heading: f64, k: f64, state: &HashMap<i64, String>, mode: &str, show_target_line: bool) -> Vec<Shape> {
+        let ctx = egui::Context::default();
+        let style = super::super::markerstyle::MarkerStyle::from_config(&serde_json::json!({"mode":mode}));
+        let scene = MinimapScene {
+            markers,
+            state,
+            target,
+            show_target_line,
+            style: &style,
+        };
+        let rect = egui::Rect::from_min_size(Pos2::ZERO, vec2(152., 152.));
+        let input = egui::RawInput {
+            screen_rect: Some(rect),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+            paint_minimap(&mut child, &scene, 1000., 1000., heading, k, 74.);
+        });
+        out.textures_delta.clear();
+        out.shapes
+            .into_iter()
+            .map(|v| v.shape)
+            .filter(|s| !matches!(s, Shape::Noop))
+            .collect()
+    }
+
+    #[test]
+    fn route_only_to_current_target_without_background_or_border() {
+        let outside = Marker::simple(1, 1400., 1000., 1, "surface", "verified", "");
+        assert!(rendered(&[outside], None, 30., 1.).is_empty());
+        let here = Marker::simple(2, 1020., 1000., 1, "surface", "verified", "");
+        let shapes = rendered(std::slice::from_ref(&here), Some(&here), 0., 1.);
+        assert_eq!(shapes.len(), 3, "Пунктир, цель и её выделение");
+        assert!(matches!(&shapes[0], Shape::Vec(dashes) if dashes.len() == 2
+            && matches!(&dashes[0], Shape::LineSegment { points, stroke }
+                if *points == [pos2(76., 76.), pos2(82., 76.)] && stroke.color == color::TARGET)));
+        assert!(
+            shapes[1..]
+                .iter()
+                .all(|s| matches!(s,Shape::Circle(c) if c.center.distance(pos2(96.,76.))<0.1 && c.radius<13.))
+        );
+        assert_eq!(rendered(&[], Some(&here), 0., 1.).len(), 3);
+        assert_eq!(rendered(std::slice::from_ref(&here), None, 0., 1.).len(), 1);
+        let reached = Marker::simple(4, 1000., 1000., 1, "surface", "verified", "");
+        assert_eq!(rendered(&[], Some(&reached), 0., 1.).len(), 2);
+        let edge = Marker::simple(3, 1072., 1000., 1, "surface", "verified", "");
+        assert!(rendered(&[edge], None, 0., 1.).is_empty());
+    }
+
+    #[test]
+    fn nearby_points_after_sixty_stops_keep_state_and_order() {
+        let mut points: Vec<_> = (1..=60).map(|id| Marker::simple(id, 1300., 1000., 2, "surface", "verified", "")).collect();
+        points.push(Marker::simple(61, 1010., 1000., 2, "surface", "verified", ""));
+        points.push(Marker::simple(62, 1010., 1000., 5, "surface", "verified", ""));
+        let state = HashMap::from([(61, "review".into()), (62, "collected".into())]);
+        let dots = styled(&points, None, 0., 1., &state, "circles", true);
+        assert_eq!(dots.len(), 2);
+        assert!(matches!(&dots[1], Shape::Circle(c) if c.fill == color::REVIEW));
+        let icons = styled(&points, Some(&points[0]), 0., 1., &state, "icons", true);
+        assert!(icons.iter().any(|s| matches!(s, Shape::Path(p) if p.fill == color::TARGET)));
+        assert!(icons.iter().any(|s| matches!(s, Shape::Circle(c) if c.center == pos2(86., 76.))));
+    }
+
+    #[test]
+    fn hiding_line_preserves_markers_target_ring_and_edge_pointer() {
+        let other = Marker::simple(1, 980., 1010., 5, "surface", "verified", "");
+        for mode in ["icons", "circles"] {
+            for distance in [30., 120.] {
+                let target = Marker::simple(2, 1000. + distance, 1000., 2, "surface", "verified", "");
+                let paint = |line| styled(std::slice::from_ref(&other), Some(&target), 45., 1., &HashMap::new(), mode, line);
+                let shown = paint(true);
+                let hidden = paint(false);
+                assert!(matches!(&shown[0], Shape::Vec(dashes) if !dashes.is_empty()));
+                assert_eq!(&shown[1..], hidden.as_slice(), "Должен исчезать только пунктир");
+                assert!(hidden.iter().any(|s| matches!(s, Shape::Circle(c) if c.stroke.color == color::TARGET)));
+            }
         }
     }
-    p.circle_stroke(c, r - 1.0, Stroke::new(2.0, Color32::from_rgba_unmultiplied(212, 178, 106, if stale { 60 } else { 140 })));
+
+    #[test]
+    fn distant_target_tracks_heading_inside_compass() {
+        for distance in [25., 55., 72.] {
+            let target = Marker::simple(1, 1000. + distance, 1000., 1, "surface", "verified", "");
+            for (heading, dir) in [(0., vec2(1., 0.)), (90., vec2(0., -1.))] {
+                let shapes = rendered(std::slice::from_ref(&target), Some(&target), heading, 0.364);
+                assert_eq!(shapes.len(), 4, "Пунктир, значок, выделение и указатель");
+                let center = pos2(76., 76.);
+                assert!(matches!(&shapes[0], Shape::Vec(dashes) if dashes.len() == 7
+                    && matches!(&dashes[0], Shape::LineSegment { points, .. }
+                        if points[0] == center && points[1].distance(center + dir * 6.) < 0.01)));
+                assert!(shapes.iter().any(|s| matches!(s, Shape::Path(path)
+                    if path.points.iter().all(|q| q.distance(center) <= 74.)
+                    && path.points.contains(&(center + dir * 73.))
+                    && path.points.contains(&(center + dir * 67. + dir.rot90() * 4.)))));
+            }
+        }
+    }
+
+    #[test]
+    fn constant_turn_stops_or_reverses_without_drift() {
+        let mut h = MarkerHeading::default();
+        for (t, a) in [(0., 348.), (0.04, 358.), (0.08, 8.)] {
+            h.measure(a, t);
+        }
+        assert!((h.angle(0.096) - 12.).abs() < 0.01);
+        assert!((h.angle(0.30) - 8.).abs() < 0.01);
+        h.measure(8., 0.12);
+        assert_eq!(h.angle(0.14), 8.);
+        h.measure(356., 0.16);
+        assert_eq!(h.angle(0.17), 356.);
+        h.measure(344., 0.20);
+        assert!((h.angle(0.22) - 338.).abs() < 0.01);
+        h.measure(357., 0.24);
+        assert_eq!(h.angle(0.26), 357.);
+        h.measure(10., 0.81);
+        assert_eq!(h.angle(0.82), 10.);
+    }
+
+    #[test]
+    fn minimap_redraws_after_loading_only_with_matching_scene() {
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(false);
+        let mut overlays = Overlays::default();
+        // Не ищем и не меняем настоящие окна Windows.
+        overlays.protected.push(MM_TITLE);
+        let feed = overlays.feed();
+        let game = GameWindow { hwnd: 0, x: 0, y: 0, w: 1920, h: 1080 };
+        let mut pose = crate::navigation::PlayerPose::at(1000., 1000.);
+        pose.heading = Some(0.);
+        pose.minimap_zoom = MAP_PER_PX / 0.364;
+        let mut frame = |floor, zoom, x| {
+            let scene = SceneData {
+                floor, minimap_zoom: zoom, show_target_line: true, circle: (190., 142., 74.),
+                markers: Arc::new(vec![Marker::simple(1, x, 1000., 2, "surface", "verified", "")]),
+                state: Arc::default(), target: None,
+                style: super::super::markerstyle::MarkerStyle::from_config(&serde_json::json!({"mode":"circles"})),
+            };
+            let mut scene = Some(scene);
+            let mut root = ctx.run_ui(Default::default(), |ui| overlays.show(ui.ctx(), Some(&game), None, scene.take()));
+            root.textures_delta.clear();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(152., 152.))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| draw_minimap(ui, &overlays.stage));
+            out.textures_delta.clear();
+            out.shapes.into_iter()
+                .filter_map(|s| match s.shape { Shape::Circle(c) => Some(c.center), _ => None }).collect::<Vec<_>>()
+        };
+        let zoom = pose.minimap_zoom;
+        feed.pose(&ctx, &pose, Instant::now());
+        assert_eq!(frame(None, zoom, 1000.).len(), 1);
+        feed.hide_minimap(&ctx);
+        assert!(frame(None, zoom, 1000.).is_empty());
+        feed.heading(&ctx, 90., Instant::now());
+        assert!(frame(None, zoom, 1000.).is_empty());
+        pose.x = 2000.;
+        feed.pose(&ctx, &pose, Instant::now());
+        assert!(frame(Some(0), zoom, 2007.28).is_empty());
+        assert!(frame(None, zoom * 2., 2007.28).is_empty());
+        let restored = frame(None, zoom, 2007.28);
+        assert_eq!(restored.len(), 1);
+        assert!(restored[0].distance(pos2(96., 76.)) < 0.1);
+    }
+
+    #[test]
+    fn no_old_markers_during_map_loading_or_reacquisition() {
+        let ctx = egui::Context::default();
+        let overlays = Overlays::default();
+        let feed = overlays.feed();
+        let t = lock(&overlays.stage).epoch;
+        let mut pose = crate::navigation::PlayerPose::at(3178.4, 2460.1);
+        pose.floor = Some(0);
+        pose.minimap_zoom = MAP_PER_PX / 0.364;
+        pose.heading = Some(276.5);
+        feed.pose(&ctx, &pose, t);
+        assert!(lock(&overlays.stage).mm.ready(t));
+        assert!(!lock(&overlays.stage).mm.ready(t + Duration::from_secs(3)));
+        feed.hide_minimap(&ctx);
+        let after = t + Duration::from_millis(500);
+        feed.heading(&ctx, 121., after);
+        assert!(!lock(&overlays.stage).mm.ready(after), "Одного компаса после M мало");
+        pose.floor = None;
+        pose.minimap_zoom = 1.;
+        pose.x = 4210.9;
+        pose.y = 2204.4;
+        pose.heading = Some(121.);
+        feed.pose(&ctx, &pose, after);
+        let mut stage = lock(&overlays.stage);
+        assert!(stage.mm.ready(after));
+        assert_eq!(stage.marker_pose(0.51), (4210.9, 2204.4, 121.));
+        drop(stage);
+        feed.hide_minimap(&ctx);
+        pose.x += 65.;
+        pose.heading = Some(297.);
+        feed.pose(&ctx, &pose, t + Duration::from_secs(1));
+        assert_eq!(lock(&overlays.stage).marker_pose(1.01), (pose.x, pose.y, 297.));
+    }
+
+    #[test]
+    fn sharp_camera_turns_keep_marker_on_the_compass() {
+        let ctx = egui::Context::default();
+        let overlay = Overlays::default();
+        let feed = overlay.feed();
+        let epoch = lock(&overlay.stage).epoch;
+        let mut player = crate::navigation::PlayerPose::at(1000., 1000.);
+        player.source = "minimap".into();
+        player.heading = Some(0.);
+        feed.pose(&ctx, &player, epoch);
+        lock(&overlay.stage).advance(0.);
+        for (i, angle) in [115., 285., 355., 5., 200., 200.].into_iter().enumerate() {
+            let time = (i + 1) as f64 * 0.04;
+            feed.heading(&ctx, angle, epoch + Duration::from_secs_f64(time));
+            let (_, _, h) = lock(&overlay.stage).marker_pose(time + 0.008);
+            assert!(shortest_turn(h, angle).abs() < 1., "Поворот {angle}, на мини-карте {h}");
+            for k in [MAP_PER_PX as f64, 0.364] {
+                let north = Marker::simple(1, 1000., 1000. - 32. * k, 1, "surface", "verified", "");
+                let shapes = rendered(&[north], None, h, k);
+                let (s, c) = angle.to_radians().sin_cos();
+                let expected = pos2(76. - 32. * s as f32, 76. - 32. * c as f32);
+                assert_eq!(shapes.len(), 1);
+                assert!(
+                    matches!(&shapes[0],Shape::Circle(p) if p.center.distance(expected)<0.6),
+                    "Угол {angle}, k={k}"
+                );
+            }
+        }
+    }
 }

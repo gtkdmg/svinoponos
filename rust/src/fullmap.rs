@@ -1,9 +1,8 @@
 //! Позиция с экрана большой карты (M), без OpenCV.
 //!
-//! Игра открывает карту по центру на игроке, «север вверх», но с любым приближением (ползунок справа).
-//! Поэтому ищем только сдвиг и масштаб: прямоугольник из середины экрана (без рамок интерфейса)
-//! сравнивается нормированной корреляцией с эталонной картой — грубо на 1/32 по набору масштабов,
-//! затем уточняется на 1/16 → 1/2. Центр экрана и есть позиция.
+//! На карте север сверху. Ищем сдвиг и масштаб по прямоугольнику вокруг игрока.
+//! Схема подземелья может быть отцентрирована на всём этаже, а не на герое.
+mod arrow;
 
 use std::time::Instant;
 
@@ -34,6 +33,7 @@ pub struct FullmapFix {
     pub y: f64,
     /// ед. карты на пиксель экрана 1080p
     pub scale: f32,
+    pub heading: Option<f64>,
     pub score: f32,
     pub second: f32,
     pub ms: f64,
@@ -57,19 +57,25 @@ struct ScreenPyr {
     ui: f32,           // пикселей экрана на пиксель 1080p
     cx: f32,
     cy: f32,
+    marker: Option<f32>,
 }
 
 impl ScreenPyr {
-    fn new(screen: &Frame) -> ScreenPyr {
+    fn new(screen: &Frame, tunnel: bool) -> Option<ScreenPyr> {
         let g = Gray::from_frame(screen);
         let ui = (screen.w as f32 / 1920.0).min(screen.h as f32 / 1080.0);
-        let (cx, cy) = (screen.w as f32 / 2.0, screen.h as f32 / 2.0);
+        let arrow = if tunnel { arrow::find(screen, ui) } else { arrow::Detection::Missing };
+        let (cx, cy, marker) = match arrow {
+            arrow::Detection::Missing => (screen.w as f32 / 2., screen.h as f32 / 2., None),
+            arrow::Detection::Player(x, y, h) => (x, y, Some(h)),
+            arrow::Detection::Ambiguous => return None,
+        };
         let mut levels = vec![g];
         while levels.last().unwrap().w > 64 {
             let next = levels.last().unwrap().downscale(2);
             levels.push(next);
         }
-        ScreenPyr { levels, ui, cx, cy }
+        Some(ScreenPyr { levels, ui, cx, cy, marker })
     }
 
     /// Шаблон для уровня карты `l` при масштабе `s`: точка (u, v) уровня ↔ сдвиг (u·l, v·l) ед. карты.
@@ -93,6 +99,12 @@ impl ScreenPyr {
             let mut u = u0;
             while u <= u1 {
                 let (sx, sy) = (self.cx + u as f32 / to_cells * self.ui, self.cy + v as f32 / to_cells * self.ui);
+                if self.marker.is_some() && ((sx - self.cx).hypot(sy - self.cy) < 19. * self.ui
+                    || sy < 110. * self.ui || sy > self.levels[0].h as f32 - 140. * self.ui
+                    || sx < 130. * self.ui || sx > self.levels[0].w as f32 - 130. * self.ui) {
+                    u += stride;
+                    continue;
+                }
                 if let Some(val) = img.sample(sx / div - 0.5 + 0.5 / div, sy / div - 0.5 + 0.5 / div) {
                     raw.push((u, v, val));
                 }
@@ -159,9 +171,9 @@ fn best_near(img: &Gray, t: &Rect, x: i32, y: i32, rad: i32) -> (f32, i32, i32) 
     b
 }
 
-fn scales() -> Vec<f32> {
+fn scales(tunnel: bool) -> Vec<f32> {
     let mut scales = Vec::new();
-    let mut s = SCALE_MIN;
+    let mut s = if tunnel { 0.33 } else { SCALE_MIN };
     while s <= SCALE_MAX {
         scales.push(s);
         s *= SCALE_STEP;
@@ -169,14 +181,14 @@ fn scales() -> Vec<f32> {
     scales
 }
 
-/// Центр экрана карты → позиция. None — на экране не карта (или однотонно).
+/// Координаты игрока на карте. None — на экране не карта (или однотонно).
 pub fn locate(reference: &Reference, screen: &Frame) -> Option<FullmapFix> {
     let t0 = Instant::now();
-    locate_in(reference, &ScreenPyr::new(screen), t0)
+    locate_in(reference, &ScreenPyr::new(screen, reference.tunnels.is_some())?, t0)
 }
 
 fn locate_in(reference: &Reference, pyr: &ScreenPyr, t0: Instant) -> Option<FullmapFix> {
-    let scales = scales();
+    let scales = scales(reference.tunnels.is_some());
     // грубо: 1/32, все масштабы, вся карта (масштабы делятся между потоками пула; порядок частей тот же)
     let l = 32;
     let img = reference.level(l);
@@ -189,6 +201,9 @@ fn locate_in(reference: &Reference, pyr: &ScreenPyr, t0: Instant) -> Option<Full
             // центр экрана может быть у самого края карты, но не за ним
             for y in 0..img.h as i32 {
                 for x in 0..img.w as i32 {
+                    if reference.tunnels.is_some() && !reference.in_region((x as f32 + 0.5) * l as f32, (y as f32 + 0.5) * l as f32) {
+                        continue;
+                    }
                     let c = ncc(img, &t, x, y);
                     if c > 0.2 {
                         out.push((c, x, y, s));
@@ -237,15 +252,17 @@ fn locate_in(reference: &Reference, pyr: &ScreenPyr, t0: Instant) -> Option<Full
         }
         refined.push((score, (x as f32 + 0.5) * 2.0, (y as f32 + 0.5) * 2.0, s));
     }
+    refined.retain(|c| reference.contains(c.1, c.2));
     refined.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let b = refined[0];
+    let b = *refined.first()?;
+    let separation = if reference.tunnels.is_some() { 80. } else { SECOND_DIST };
     let second = refined
         .iter()
-        .filter(|c| ((c.1 - b.1).powi(2) + (c.2 - b.2).powi(2)).sqrt() > SECOND_DIST)
+        .filter(|c| reference.distant((c.1, c.2), (b.1, b.2), separation))
         .map(|c| c.0)
         .fold(0.0, f32::max);
     if !reference.contains(b.1, b.2) {
         return None;
     }
-    Some(FullmapFix { x: b.1 as f64, y: b.2 as f64, scale: b.3, score: b.0, second, ms: t0.elapsed().as_secs_f64() * 1000.0 })
+    Some(FullmapFix { x: b.1 as f64, y: b.2 as f64, scale: b.3, heading: pyr.marker.map(f64::from), score: b.0, second, ms: t0.elapsed().as_secs_f64() * 1000.0 })
 }

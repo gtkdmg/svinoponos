@@ -22,7 +22,7 @@ use crate::navigation::{PlayerPose, shortest_turn};
 use crate::ocr::Ocr;
 use crate::perf::{self, STATS};
 use crate::winapi::{self, GameWindow, Grabber};
-use crate::{GAME_PROCESS, compass, fullmap};
+use crate::{GAME_PROCESS, compass};
 
 /// сколько раз пробуем взять позицию с экрана карты за одно открытие и как часто
 const MAP_TRIES: u32 = 4;
@@ -85,6 +85,7 @@ struct Shared {
     running: AtomicBool,
     win: Mutex<Option<GameWindow>>,
     hud_hidden: AtomicBool,
+    mode: Mutex<crate::sewer::Mode>,
 }
 
 pub struct Worker {
@@ -132,7 +133,8 @@ impl Worker {
     pub fn start_with(cfg: Value, locator: Locator, sink: impl Fn(&Event) + Send + Sync + 'static) -> Worker {
         let (tx, rx) = channel();
         let tx = Events { tx, sink: Arc::new(sink) };
-        let shared = Arc::new(Shared { running: AtomicBool::new(true), win: Mutex::new(None), hud_hidden: AtomicBool::new(false) });
+        let shared = Arc::new(Shared { running: AtomicBool::new(true), win: Mutex::new(None), hud_hidden: AtomicBool::new(false),
+            mode: Mutex::new(crate::sewer::Mode::from_config(&cfg)) });
         let mut threads = Vec::new();
         {
             let (s, t, c) = (shared.clone(), tx.clone(), cfg.clone());
@@ -147,6 +149,10 @@ impl Worker {
             threads.push(std::thread::Builder::new().name("uid".into()).spawn(move || uid_loop(s, t, c)).unwrap());
         }
         Worker { events: rx, shared, threads }
+    }
+
+    pub fn set_tracking_mode(&self, mode: crate::sewer::Mode) {
+        *self.shared.mode.lock().unwrap() = mode;
     }
 
     pub fn stop(&mut self) {
@@ -238,6 +244,10 @@ impl MissBackoff {
     }
 }
 
+fn compass_heading(phase: f32, bearing: Option<f32>, last: Option<f64>) -> Option<f64> {
+    bearing.map(f64::from).or_else(|| last.map(|h| compass::nearest(&compass::candidates(phase), h as f32) as f64))
+}
+
 fn position_loop(sh: Arc<Shared>, tx: Events, cfg: Value, mut loc: Locator) {
     winapi::lower_thread_priority(-1);
     let mut grabber = Grabber::new();
@@ -254,6 +264,7 @@ fn position_loop(sh: Arc<Shared>, tx: Events, cfg: Value, mut loc: Locator) {
     let region = Region::new(x0, y0, size, size);
     let (gx, gy) = (ccx - x0 as f32, ccy - y0 as f32);
     loc.geometry.radius = cr;
+    let mut loc = crate::sewer::Tracker::new(loc, crate::sewer::Offset::read(&crate::paths::map_tiles_dir()));
 
     let mut focused: Option<bool> = None;
     let mut mm_visible: Option<bool> = None;
@@ -265,7 +276,7 @@ fn position_loop(sh: Arc<Shared>, tx: Events, cfg: Value, mut loc: Locator) {
     let mut heading: Option<f64> = None;
     // экран большой карты (M): позиция берётся один раз за открытие, если две попытки подряд согласны
     let mut map_done = false;
-    let mut map_prev: Option<(f64, f64)> = None;
+    let mut map_prev: Option<(f64, f64, Option<usize>)> = None;
     let mut map_tries = 0u32;
     let mut map_fails = 0u32;
     let mut map_last: Option<Instant> = None;
@@ -274,14 +285,26 @@ fn position_loop(sh: Arc<Shared>, tx: Events, cfg: Value, mut loc: Locator) {
 
     while sh.running.load(Ordering::Relaxed) {
         let t0 = Instant::now();
+        let mode = *sh.mode.lock().unwrap();
+        if loc.set_mode(mode) {
+            last_sig = None;
+            last_fix_at = None;
+            last_fix_ok = false;
+            backoff = MissBackoff::default();
+            (map_done, map_prev, map_tries, map_fails, map_last) = (false, None, 0, 0, None);
+        }
         let win = winapi::foreground_game_window(GAME_PROCESS);
         *sh.win.lock().unwrap() = win;
         if Some(win.is_some()) != focused {
             focused = Some(win.is_some());
+            perf::log(if win.is_some() { "tracking focus=game" } else { "tracking focus=paused" });
             let _ = tx.send(Event::Focus(win));
             if win.is_none() {
                 let _ = tx.send(Event::State("paused", crate::t!("Пауза: окно игры не активно", "Paused: the game window is not active").into()));
                 loc.reset();
+                last_fix_at = None;
+                last_fix_ok = false;
+                (map_done, map_prev, map_tries, map_fails, map_last) = (false, None, 0, 0, None);
                 backoff = MissBackoff::default();
                 mm_visible = None;
                 hidden_since = None;
@@ -318,12 +341,22 @@ fn position_loop(sh: Arc<Shared>, tx: Events, cfg: Value, mut loc: Locator) {
             let visible = raw_visible;
             let _ = tx.send(Event::MinimapVisible(visible));
             if visible {
+                // Точка, распознанная на M, могла быть местом отправления:
+                // между M и возвратом компаса проходит загрузка телепорта.
+                if let Some(t) = hidden_since {
+                    loc.minimap_hidden(t.elapsed());
+                }
                 last_sig = None;
+                last_fix_at = None;
                 hidden_since = None;
                 (map_done, map_prev, map_tries, map_fails, map_last) = (false, None, 0, 0, None);
                 backoff = MissBackoff::default();
                 sh.hud_hidden.store(false, Ordering::Relaxed);
             } else {
+                loc.reset();
+                if loc.uncertain_layer() {
+                    let _ = tx.send(Event::State("uncertain_layer", crate::t!("Мини-карты не видно", "Minimap not visible").into()));
+                }
                 hidden_since = Some(Instant::now());
             }
         }
@@ -334,7 +367,10 @@ fn position_loop(sh: Arc<Shared>, tx: Events, cfg: Value, mut loc: Locator) {
         let visible = mm_visible == Some(true) && raw_visible;
         let hidden = mm_visible == Some(false) && !raw_visible;
         if visible {
-            let h_now = heading.map(|h| compass::nearest(&compass::candidates(ang), h as f32) as f64);
+            // На улице кольцо тоже повторяется каждые 90°. Когда буквы
+            // различимы, они важнее ближайшего к прошлому угла.
+            let bearing = compass::bearing(&gray, cxs, cys, s, (ang, ring));
+            let h_now = compass_heading(ang, bearing, heading);
             let sig = signature(&gray, cxs, cys, cr * s);
             let changed = last_sig.as_ref().is_none_or(|p| {
                 p.len() != sig.len() || p.iter().zip(&sig).map(|(a, b)| (a - b).abs()).sum::<f32>() / sig.len() as f32 > MOVED_DIFF
@@ -343,22 +379,35 @@ fn position_loop(sh: Arc<Shared>, tx: Events, cfg: Value, mut loc: Locator) {
                 last_activity = Instant::now();
             }
             let age = last_fix_at.map_or(f64::INFINITY, |t| t.elapsed().as_secs_f64());
-            let mut due = changed || age >= FIX_MAX_AGE;
+            // Сразу подтверждаем переход следующим кадром. Промах без движения
+            // повторяем по таймеру, иначе у лестницы до повтора проходила секунда.
+            let mut due = changed || age >= FIX_MAX_AGE || loc.confirming() || !last_fix_ok;
             let profile = if last_fix_ok { None } else { Some(radial_profile(&gray, cxs, cys, cr * s)) };
             if let Some(p) = &profile {
                 backoff.observe(p);
-                if age < backoff.delay() {
+                if !loc.confirming() && age < loc.retry_delay(backoff.delay()) {
                     due = false;
                 }
+            }
+            // При развороте не задерживаем метки до конца поиска позиции.
+            // Слабое чтение кольца сначала проверяем по самой карте.
+            let early = bearing.filter(|&b| heading.is_some_and(|h| shortest_turn(h, b as f64).abs() > 3.0));
+            if let Some(h) = early {
+                let _ = tx.send(Event::Heading(h as f64, captured));
             }
             let mut fixed = false;
             if due {
                 last_fix_at = Some(Instant::now());
                 let tl = Instant::now();
                 // яркость и фаза компаса этого кадра уже посчитаны выше — не считать второй раз
-                let res = loc.locate_prepared(&gray, (ang, ring), gx, gy, s, None);
+                let res = loc.locate_view(crate::locator::Minimap {
+                    gray: &gray, phase: (ang, ring), bearing, center: (gx, gy), scale: s,
+                });
                 STATS.add("привязка", ms(tl));
-                last_fix_ok = res.pose.is_some();
+                // Во время расчёта пользователь мог закрепить другой этаж.
+                // Старый результат не отправляем ни карте, ни наложениям.
+                if mode != *sh.mode.lock().unwrap() { continue; }
+                last_fix_ok = res.pose.as_ref().is_some_and(|p| p.source != "relative");
                 if last_fix_ok {
                     backoff.hit();
                 } else {
@@ -371,13 +420,16 @@ fn position_loop(sh: Arc<Shared>, tx: Events, cfg: Value, mut loc: Locator) {
                     let _ = tx.send(Event::State("tracking", res.status));
                     fixed = true;
                 } else {
-                    let _ = tx.send(Event::State("no_pose", crate::tf!("{} · улиц не видно, курс по компасу", "{} · streets not visible, heading from the compass", res.status)));
+                    let key = if loc.uncertain_layer() { "uncertain_layer" } else { "no_pose" };
+                    let _ = tx.send(Event::State(key, res.status));
                 }
             }
             if !fixed {
                 if let Some(h) = h_now {
                     heading = Some(h);
-                    let _ = tx.send(Event::Heading(h, captured));
+                    if early.is_none() {
+                        let _ = tx.send(Event::Heading(h, captured));
+                    }
                 }
             }
         }
@@ -390,19 +442,25 @@ fn position_loop(sh: Arc<Shared>, tx: Events, cfg: Value, mut loc: Locator) {
             if let Some(screen) = grabber.grab_rect(w.x as i32, w.y as i32, w.w as i32, w.h as i32) {
                 let tm = Instant::now();
                 let shot_at = tm;
-                let fix = fullmap::locate(&loc.reference, &screen).filter(|f| f.accepted());
+                let fix = loc.fullmap(&screen);
+                if mode != *sh.mode.lock().unwrap() { continue; }
+                if fix.is_none() { map_prev = None; }
                 STATS.add("карта·привязка", ms(tm));
-                if let Some(f) = fix {
-                    if map_prev.is_some_and(|(px, py)| (f.x - px).abs() + (f.y - py).abs() < 25.0) {
-                        let mut pose = PlayerPose::at(f.x, f.y);
-                        pose.heading = heading;
-                        pose.source = "fullmap".into();
-                        pose.confidence = 0.8;
+                if let Some((mut pose, score)) = fix {
+                    let (x, y, floor) = (pose.x, pose.y, pose.floor);
+                    if map_prev.is_some_and(|(px, py, prev)| prev == floor && (x - px).abs() + (y - py).abs() < 25.0) {
+                        // На M стрелка показывает персонажа. При небольшом угле
+                        // между ним и камерой сохраняем курс компаса для навигации.
+                        if pose.heading.is_none() || matches!((heading, pose.heading), (Some(h), Some(a)) if shortest_turn(h, a).abs() < 45.) {
+                            pose.heading = heading;
+                        }
+                        heading = pose.heading;
+                        loc.accept(&pose, score);
                         map_done = true;
-                        let _ = tx.send(Event::Pose(pose, f.score, shot_at));
-                        let _ = tx.send(Event::State("tracking", crate::tf!("Позиция взята с экрана карты · совпадение {:.2}", "Position taken from the map screen · match {:.2}", f.score)));
+                        let _ = tx.send(Event::Pose(pose, score, shot_at));
+                        let _ = tx.send(Event::State("tracking", crate::tf!("Позиция взята с экрана карты · совпадение {score:.2}", "Position taken from the map screen · match {score:.2}")));
                     }
-                    map_prev = Some((f.x, f.y));
+                    map_prev = Some((x, y, floor));
                 } else {
                     map_fails += 1;
                 }
@@ -689,6 +747,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compass_letters_resolve_fast_turns_even_on_surface() {
+        for (last, next) in [(0., 115.), (115., 285.), (25., 205.), (350., 5.)] {
+            let phase = (-next as f32).rem_euclid(90.);
+            assert_eq!(compass_heading(phase, Some(next), Some(last)), Some(next as f64));
+        }
+        // На нечитаемом компасе сохраняем выбор ближайшей четверти.
+        assert_eq!(compass_heading(85., None, Some(350.)), Some(5.));
+        assert_eq!(compass_heading(85., None, None), None);
+    }
+
+    #[test]
     fn backoff_doubles_and_resets() {
         let mut b = MissBackoff::default();
         assert_eq!(b.delay(), 0.0);
@@ -713,8 +782,7 @@ mod tests {
 
     #[test]
     fn radial_profile_ignores_rotation() {
-        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let Ok(shot) = Frame::load(&root.join("../docs/test_screenshot.png")) else { return };
+        let shot = crate::map_tests::screen();
         let g = Gray::from_frame(&shot.crop(98, 50, 282, 234));
         let a = radial_profile(&g, 92.0, 92.0, 74.0);
         // тот же круг, повёрнутый на 37°

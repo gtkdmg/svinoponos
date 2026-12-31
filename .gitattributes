@@ -1,0 +1,3 @@
+# cmd.exe может пропускать начало команд в многострочных блоках с LF.
+build_rust.bat text eol=crlf
+rust/Start-Test.cmd text eol=crlf

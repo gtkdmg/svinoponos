@@ -17,6 +17,8 @@ pub mod hotkeys;
 pub mod i18n;
 pub mod locator;
 pub mod maplayout;
+#[cfg(test)]
+mod map_tests;
 pub mod mapupdate;
 pub mod marks_import;
 pub mod markers;
@@ -27,6 +29,7 @@ pub mod perf;
 pub mod planner;
 pub mod pool;
 pub mod profile;
+pub mod sewer;
 pub mod track;
 pub mod winapi;
 pub mod ui;

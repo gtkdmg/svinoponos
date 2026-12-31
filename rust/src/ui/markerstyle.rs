@@ -64,7 +64,7 @@ pub struct MarkerStyle {
 
 impl MarkerStyle {
     pub fn from_config(v: &Value) -> MarkerStyle {
-        let icons = v["mode"].as_str() == Some("icons");
+        let icons = v["mode"].as_str() != Some("circles");
         let size = v["size"].as_f64().unwrap_or(1.0).clamp(0.6, 1.8) as f32;
         let colors = v["colors"].as_object().map(|o| {
             o.iter().filter(|(g, _)| GROUPS.contains(&g.as_str()))

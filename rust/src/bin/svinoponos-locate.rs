@@ -1,5 +1,6 @@
 //! Позиция по мини-карте на скриншотах:  svinoponos-locate <папка тайлов> <скрин.png>...
 //! Для каждого скриншота: поиск по всей карте и повторный поиск рядом с найденным (как при движении).
+//! --check требует читаемые кадры и позицию при обоих поисках на каждом из них.
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -60,9 +61,18 @@ fn main() {
         }
         return;
     }
+    let check = args.iter().any(|a| a == "--check");
+    if check && files.is_empty() {
+        eprintln!("[FAIL] нужен контрольный кадр мини-карты");
+        std::process::exit(1);
+    }
     for p in files {
         let shot = match Frame::load(&PathBuf::from(p)) {
             Ok(f) => f,
+            Err(e) if check => {
+                eprintln!("[FAIL] контрольный кадр: {e}");
+                std::process::exit(1);
+            }
             Err(e) => {
                 println!("[--]   {p}: {e}");
                 continue;
@@ -79,6 +89,10 @@ fn main() {
             None => format!("{} ({:.0} мс)", r.status, r.ms),
         };
         let name = PathBuf::from(p).file_name().unwrap().to_string_lossy().to_string();
+        if check && (first.pose.is_none() || again.pose.is_none()) {
+            eprintln!("[FAIL] {name}: {} | рядом с прошлой: {}", fmt(&first), fmt(&again));
+            std::process::exit(1);
+        }
         println!("[{}]   {name}: {} | рядом с прошлой: {}", if first.pose.is_some() { "OK" } else { "--" }, fmt(&first), fmt(&again));
     }
 }

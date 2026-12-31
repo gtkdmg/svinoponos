@@ -15,14 +15,18 @@ pub struct PlayerPose {
     /// куда повёрнута камера, градусы; None — неизвестно
     pub heading: Option<f64>,
     pub layer: String,
-    /// manual | minimap
+    /// Индекс подземной схемы из sewer::FLOORS.
+    pub floor: Option<usize>,
+    /// Масштаб содержимого внутри неизменного круга мини-карты.
+    pub minimap_zoom: f32,
+    /// manual | minimap | fullmap | relative
     pub source: String,
     pub confidence: f64,
 }
 
 impl PlayerPose {
     pub fn at(x: f64, y: f64) -> Self {
-        PlayerPose { x, y, heading: None, layer: "surface".into(), source: "manual".into(), confidence: 1.0 }
+        PlayerPose { x, y, heading: None, layer: "surface".into(), floor: None, minimap_zoom: 1., source: "manual".into(), confidence: 1.0 }
     }
 }
 

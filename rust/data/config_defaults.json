@@ -41,7 +41,7 @@
   "route_mode": "plan"
  },
  "marker_style": {
-  "mode": "circles",
+  "mode": "icons",
   "size": 1.0,
   "colors": {}
  },
@@ -152,9 +152,10 @@
   "opacity": 0.92,
   "smoothing": 0.25
  },
+ "mm_default_on": true,
  "minimap_overlay": {
   "enabled": true,
-  "map_opacity": 0.35
+  "show_target_line": true
  },
  "autocollect": {
   "enabled": true,

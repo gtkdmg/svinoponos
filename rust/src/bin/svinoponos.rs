@@ -101,6 +101,23 @@ fn main() -> eframe::Result {
         svinoponos::paths::set_migration_prompt(ask_migration);
     }
     winapi::set_dpi_awareness();
+    // Не создаём пустой config.json после сбоя переноса. При следующем запуске
+    // пользователь сможет повторить копирование из прежней папки.
+    if let Some(m) = svinoponos::paths::migration().filter(|m| m.incomplete) {
+        if arg("--screenshot").is_none() {
+            let text = if svinoponos::i18n::resolve("auto") == "en" {
+                "Could not finish copying your data. Your original files are safe. Check free space and permissions, then restart to retry."
+            } else {
+                "Не удалось перенести все данные. Исходные файлы сохранены. Проверьте свободное место и права доступа, затем запустите программу снова."
+            };
+            rfd::MessageDialog::new()
+                .set_title("SvinoPonos")
+                .set_description(format!("{text}\n\n{} → {}\n{}", m.from.display(), m.to.display(), m.errors[0]))
+                .set_level(rfd::MessageLevel::Error)
+                .show();
+        }
+        return Ok(());
+    }
     // «ниже обычного» (BELOW_NORMAL_PRIORITY_CLASS): игра на переднем плане важнее; окну хватает
     // простаивающих ядер, а потоки чтения экрана и так понижены относительно класса процесса
     winapi::lower_process_priority();
@@ -121,7 +138,7 @@ fn main() -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(concat!("SvinoPonos ", env!("CARGO_PKG_VERSION")))
         .with_inner_size([w, h])
-        .with_min_inner_size([1100.0, 680.0])
+        .with_min_inner_size([400.0, 540.0])
         .with_transparent(true); // нужно для прозрачных окон-наложений (контекст общий)
     // значок окна и панели задач (без него Windows показывает пустой значок)
     if let Some(icon) = svinoponos::ui::logo::icon_data() {

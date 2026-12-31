@@ -28,18 +28,6 @@ fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
 }
 
-/// Старая выгрузка трекера markers_cleaned.csv (из версии на Python) в репозиторий не входит:
-/// положите её в корень проекта, чтобы проверки с ней шли. Без неё они пропускаются.
-fn cleaned() -> Option<PathBuf> {
-    let p = root().join("markers_cleaned.csv");
-    if p.is_file() {
-        Some(p)
-    } else {
-        eprintln!("пропущено: нет {} (старая выгрузка трекера, в репозиторий не входит)", p.display());
-        None
-    }
-}
-
 fn mk(id: i64, x: f64, y: f64) -> Marker {
     Marker::simple(id, x, y, 2, "surface", "verified", "Луг")
 }
@@ -69,7 +57,7 @@ fn config_roundtrip_and_defaults() {
     assert_eq!(reg.w, 176);
     assert!(c2.presets().iter().any(|(n, _)| n == config::EFFICIENT));
     assert_eq!(c2.nav()["route_mode"], "plan");
-    assert_eq!(c2.data["marker_style"]["mode"], "circles");
+    assert_eq!(c2.data["marker_style"]["mode"], "icons");
     // старый файл без новых ключей всё равно загружается и дополняется
     let mut c3 = Config::open(c.path.clone());
     c3.data["presets"].as_object_mut().unwrap().shift_remove(config::EFFICIENT);
@@ -77,7 +65,96 @@ fn config_roundtrip_and_defaults() {
     c3.save().unwrap();
     let c4 = Config::open(c.path.clone());
     assert!(c4.presets().iter().any(|(n, _)| n == config::EFFICIENT));
-    assert_eq!(c4.data["marker_style"]["mode"], "circles");
+    assert_eq!(c4.data["marker_style"]["mode"], "icons");
+    // Сохранённый выбор пользователя 2.1.8 важнее нового значения по умолчанию.
+    let mut old = c4;
+    old.data["marker_style"]["mode"] = serde_json::json!("circles");
+    old.save().unwrap();
+    assert_eq!(Config::open(old.path).data["marker_style"]["mode"], "circles");
+}
+
+#[test]
+fn minimap_keeps_first_choice_and_legacy_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let mut cfg = Config::open(path.clone());
+    assert_eq!(cfg.data["minimap_overlay"]["enabled"], true);
+    assert_eq!(cfg.data["minimap_overlay"]["show_target_line"], true);
+    cfg.data["minimap_overlay"]["show_target_line"] = false.into();
+    cfg.save().unwrap();
+    let saved = Config::open(path.clone());
+    assert_eq!(saved.data["minimap_overlay"]["show_target_line"], false);
+    assert_eq!(saved.data["minimap_overlay"]["enabled"], true);
+    cfg.data["minimap_overlay"]["enabled"] = false.into();
+    cfg.save().unwrap();
+    let saved = Config::open(path.clone());
+    assert_eq!(saved.data["minimap_overlay"]["enabled"], false);
+    assert_eq!(saved.data["minimap_overlay"]["show_target_line"], false);
+
+    for old in [r#"{"minimap_overlay":{"enabled":false}}"#,
+                r#"{"mm_default_on":false,"minimap_overlay":{"enabled":false}}"#] {
+        std::fs::write(&path, old).unwrap();
+        let cfg = Config::open(path.clone());
+        assert_eq!(cfg.data["minimap_overlay"]["enabled"], false);
+        assert_eq!(cfg.data["minimap_overlay"]["show_target_line"], true);
+        cfg.save().unwrap();
+        assert_eq!(Config::open(path.clone()).data["minimap_overlay"]["enabled"], false);
+    }
+}
+
+#[test]
+fn migrate_portable_218_profiles_map_and_custom_settings() {
+    use std::fs;
+    use svinoponos::paths;
+    let root = tempfile::tempdir().unwrap();
+    let old = root.path().join("SvinoPonos-2.1.8/data");
+    let new = root.path().join(concat!("SvinoPonos-", env!("CARGO_PKG_VERSION"), "/data"));
+    let legacy = root.path().join("legacy");
+    for dir in ["profiles/backups", "map"] {
+        fs::create_dir_all(old.join(dir)).unwrap();
+    }
+    let config = serde_json::json!({
+        "language": "en", "last_profile": "1234567890",
+        "data_file": old.join("markers_merged.csv"), "hotkeys": {"collect": "Ctrl+Shift+K"},
+        "presets": {"Свои цели": [5, 16]}, "minimap_overlay": {"enabled": false},
+        "navigation": {"preset": "Свои цели", "layer": "surface", "hidden": {"ids":[22], "types":[121]}},
+        "updates": {"check": false}, "overlay": {"details": {"chest": {"enabled": false}}}
+    });
+    let journal = "\u{feff}".to_owned() + r#"{"states":{"12":"collected","13":"review"},"settings":{"mine":1}}"#;
+    fs::write(old.join("config.json"), config.to_string()).unwrap();
+    fs::write(old.join("profiles/1234567890.json"), &journal).unwrap();
+    fs::write(old.join("profiles/backups/1234567890-20000101-000000.json"), &journal).unwrap();
+    fs::write(old.join("profiles/local.json"), r#"{"states":{"27":"postponed"}}"#).unwrap();
+    fs::write(old.join("markers_merged.csv"), "my base").unwrap();
+    fs::write(old.join("map/6_4.webp"), "my tile").unwrap();
+    let moved = paths::migrate_from(&old, &legacy, &new);
+    assert!(moved.errors.is_empty(), "{:?}", moved.errors);
+    let cfg = Config::open(new.join("config.json"));
+    for key in ["language", "last_profile", "hotkeys", "presets", "minimap_overlay", "navigation", "updates", "overlay"] {
+        if let Some(values) = config[key].as_object() {
+            for (field, value) in values {
+                assert_eq!(&cfg.data[key][field], value, "{key}.{field}");
+            }
+        } else {
+            assert_eq!(cfg.data[key], config[key]);
+        }
+    }
+    assert_eq!(PathBuf::from(cfg.data["data_file"].as_str().unwrap()), new.join("markers_merged.csv"));
+    assert!(cfg.hidden_targets().ids.contains(&22));
+    assert!(cfg.hidden_targets().types.contains(&121));
+    let profiles = new.join("profiles");
+    let mut main = Profile::open("1234567890", Some(profiles.clone())).unwrap();
+    assert_eq!(main.status(12), "collected");
+    assert_eq!(main.status(13), "review");
+    assert_eq!(main.settings["mine"], 1);
+    assert_eq!(Profile::open("local", Some(profiles)).unwrap().status(27), "postponed");
+    let backup = main.backups().pop().unwrap();
+    main.set_status(12, "remaining", true).unwrap();
+    main.restore(&backup).unwrap();
+    assert_eq!(main.status(12), "collected");
+    assert_eq!(fs::read_to_string(old.join("profiles/1234567890.json")).unwrap(), journal);
+    assert_eq!(fs::read_to_string(old.join("config.json")).unwrap(), config.to_string());
+    assert_eq!(fs::read_to_string(new.join("map/6_4.webp")).unwrap(), "my tile");
 }
 
 #[test]
@@ -94,6 +171,17 @@ fn config_reads_python_file() {
     let names: Vec<String> = c.presets().into_iter().map(|(n, _)| n).collect();
     assert_eq!(names[0], "Мой");
     assert!(names.contains(&"Сундуки".to_string()));
+}
+
+#[test]
+fn utf8_bom_keeps_existing_windows_settings() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("config.json");
+    std::fs::write(&p, "\u{feff}{\"hotkeys\":{\"collect\":\"Shift+F6\"},\"language\":\"en\"}").unwrap();
+    let settings = Config::open(p.clone());
+    assert_eq!(settings.data["language"], "en");
+    assert_eq!(settings.data["hotkeys"]["collect"], "Shift+F6");
+    assert!(!p.with_extension("broken.json").exists());
 }
 
 #[test]
@@ -235,14 +323,21 @@ fn hint_and_code() {
 }
 
 #[test]
-#[ignore = "нужна старая выгрузка markers_cleaned.csv, которой нет в репозитории; запуск: cargo test -- --include-ignored"]
 fn real_base() {
-    let Some(cleaned) = cleaned() else { return };
-    let (ms, w) = markers::load_markers(&cleaned).unwrap();
-    assert!(ms.len() > 1000 && w.is_empty(), "{} {:?}", ms.len(), &w[..w.len().min(3)]);
+    // Из markers_cleaned.csv версии d31554b взяты все строки без подсказок и заметок.
+    let cleaned = root().join("rust/tests/data/markers_cleaned.csv");
+    let (raw, w) = markers::load_markers_raw(&cleaned).expect("нужна историческая база tests/data/markers_cleaned.csv");
+    assert!(w.is_empty(), "{w:?}");
+    assert_eq!(raw.len(), 1034);
+    assert!(raw.iter().all(|m| !m.extra.contains_key("sources")));
+    assert_eq!(raw.iter().filter(|m| m.layer == "sewer").count(), 100);
+    let (ms, pairs) = markers::dedupe(raw);
+    assert!(pairs.is_empty(), "старая база без колонки sources не должна меняться");
+    assert_eq!(ms.len(), 1034);
     let f = Filter { types: Types::Only([1, 2, 3, 4, 16].into()), layer: Some("sewer".into()), ..Default::default() };
     let chests = markers::filter_markers(&ms, &f);
-    assert!(!chests.is_empty() && chests.iter().all(|m| m.layer == "sewer"));
+    assert_eq!(chests.len(), 60);
+    assert!(chests.iter().all(|m| m.layer == "sewer" && matches!(m.type_id, 2..=4)));
 }
 
 // ---------------------------------------------------------------- планировщик
@@ -439,11 +534,19 @@ fn dedupe_real_base() {
     let mut ch = markers::carry_statuses(&al, st);
     ch.sort();
     assert_eq!(ch, vec![(2843, "postponed".to_string()), (3717, "collected".to_string())]);
-    // старая база без колонки sources не меняется
-    let Some(cleaned) = cleaned() else { return };
-    let (clean, w) = markers::load_markers_raw(&cleaned).unwrap();
-    let n = clean.len();
-    assert!(w.is_empty() && markers::dedupe(clean).1.is_empty() && n == 1034);
+}
+
+#[test]
+fn legacy_csv_without_sources_keeps_neighbours_and_layers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("markers_cleaned.csv");
+    std::fs::write(&path, "id,x,y,z,zone,type_id\n1,150,200,0,Луг,2\n2,153,201,0,Луг,2\n3,150,200,-5,Зал,2\n").unwrap();
+    let (ms, warnings) = markers::load_markers(&path).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(ms.len(), 3);
+    let f = Filter { types: Types::Only([2].into()), layer: Some("sewer".into()), ..Default::default() };
+    let sewer = markers::filter_markers(&ms, &f);
+    assert_eq!(sewer.iter().map(|m| m.id).collect::<Vec<_>>(), [3]);
 }
 
 #[test]
@@ -550,4 +653,138 @@ fn two_backups_in_one_second_keep_order() {
     let list = p.backups();
     assert_eq!(list.len(), 2);
     assert_eq!(list[0], b, "{list:?}");
+}
+
+#[test]
+fn restore_oldest_at_limit_keeps_source_and_one_rollback_copy() {
+    use svinoponos::profile::MAX_BACKUPS;
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = Profile::open("local", Some(dir.path().to_path_buf())).unwrap();
+    p.set_status(5, "collected", true).unwrap();
+    let copies = dir.path().join("backups");
+    std::fs::create_dir_all(&copies).unwrap();
+    for i in 0..MAX_BACKUPS {
+        std::fs::copy(&p.path, copies.join(format!("local-20000101-0000{i:02}.json"))).unwrap();
+    }
+    let before = p.backups();
+    let selected = before.last().unwrap();
+    p.set_status(5, "review", true).unwrap();
+    p.restore(selected).unwrap();
+    assert_eq!(p.status(5), "collected");
+    assert_eq!(Profile::open("local", Some(dir.path().to_path_buf())).unwrap().status(5), "collected");
+    assert!(selected.is_file());
+    let after = p.backups();
+    assert_eq!(after.len(), MAX_BACKUPS);
+    assert_eq!(after.iter().filter(|f| !before.contains(f)).count(), 1);
+    p.restore(&after[0]).unwrap();
+    assert_eq!(p.status(5), "review");
+}
+
+#[test]
+fn restore_rechecks_current_uid_before_replacing_or_rotating() {
+    let t = tempfile::tempdir().unwrap();
+    let mut a = Profile::open("1234567890", Some(t.path().to_path_buf())).unwrap();
+    let mut b = Profile::open("1234567891", Some(t.path().to_path_buf())).unwrap();
+    a.set_status(1, "collected", true).unwrap();
+    b.set_status(7, "review", true).unwrap();
+    let backup = a.backup().unwrap();
+    let previous = std::fs::read(&b.path).unwrap();
+    assert!(b.restore(&backup).is_err());
+    assert_eq!(b.status(7), "review");
+    assert!(b.backups().is_empty());
+    assert_eq!(std::fs::read(&b.path).unwrap(), previous);
+    for old in [r#"{"uid":1234567891,"states":{"3":"postponed"}}"#, r#"{"states":{"3":"postponed"}}"#] {
+        let legacy = t.path().join("legacy.json");
+        std::fs::write(&legacy, old).unwrap();
+        b.restore(&legacy).unwrap();
+        assert_eq!(b.status(3), "postponed");
+    }
+}
+
+#[test]
+fn failed_initial_read_cannot_overwrite_files_after_access_returns() {
+    use std::fs;
+    let d = tempfile::tempdir().unwrap();
+    let cfg = d.path().join("config.json");
+    let journal = d.path().join("local.json");
+    // Файлы недоступны при первом чтении, но позднее снова доступны для записи.
+    fs::create_dir(&cfg).unwrap();
+    fs::create_dir(&journal).unwrap();
+    let mut c = Config::open(cfg.clone());
+    let mut p = Profile::open("local", Some(d.path().to_owned())).unwrap();
+    fs::remove_dir(&cfg).unwrap();
+    fs::remove_dir(&journal).unwrap();
+    let settings = r#"{"language":"en"}"#;
+    let progress = r#"{"states":{"17":"collected"}}"#;
+    fs::write(&cfg, settings).unwrap();
+    fs::write(&journal, progress).unwrap();
+    assert!(c.save().is_err());
+    assert!(p.set_status(18, "review", true).is_err());
+    assert_eq!(fs::read_to_string(&cfg).unwrap(), settings);
+    assert_eq!(fs::read_to_string(&journal).unwrap(), progress);
+    c.load();
+    p.load();
+    assert_eq!(c.data["language"], "en");
+    assert_eq!(p.status(17), "collected");
+    c.save().unwrap();
+    p.set_status(18, "review", true).unwrap();
+}
+
+#[test]
+fn failed_write_keeps_progress_and_undo_stack_in_sync() {
+    let t = tempfile::tempdir().unwrap();
+    let mut p = Profile::open("local", Some(t.path().to_path_buf())).unwrap();
+    p.set_status(1, "collected", true).unwrap();
+    let blocked = p.path.with_extension("json.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    assert!(p.set_status(2, "review", true).is_err());
+    assert_eq!(p.status(2), "remaining");
+    assert!(p.undo().is_none());
+    assert_eq!(p.status(1), "collected");
+    assert_eq!(p.history.len(), 1);
+    std::fs::remove_dir(&blocked).unwrap();
+    assert_eq!(p.undo().unwrap().marker_id, 1);
+    assert_eq!(p.status(1), "remaining");
+    assert!(p.set_status(2, "review", true).unwrap());
+    assert_eq!(Profile::open("local", Some(t.path().to_path_buf())).unwrap().status(2), "review");
+}
+
+#[test]
+fn unreadable_backup_does_not_change_progress_or_rotate_copies() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = Profile::open("local", Some(dir.path().to_path_buf())).unwrap();
+    p.set_status(5, "postponed", true).unwrap();
+    let original = std::fs::read(&p.path).unwrap();
+    let bad = dir.path().join("bad.json");
+    assert!(p.restore(&bad).is_err());
+    for text in [
+        "{", "{}", r#"{"states":{"5":"unknown"}}"#,
+        r#"{"states":{"5":"collected","6":null}}"#,
+        r#"{"states":{"broken":"review"}}"#,
+    ] {
+        std::fs::write(&bad, text).unwrap();
+        assert!(p.restore(&bad).is_err(), "{text}");
+    }
+    assert_eq!(p.status(5), "postponed");
+    assert_eq!(std::fs::read(&p.path).unwrap(), original);
+    assert!(p.backups().is_empty());
+}
+
+#[test]
+fn manually_copied_portable_config_uses_its_own_markers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let previous = tmp.path().join("2.1.8/data");
+    let current = tmp.path().join(concat!(env!("CARGO_PKG_VERSION"), "/data"));
+    for d in [&previous, &current] {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::write(d.join("markers_merged.csv"), "copy").unwrap();
+    }
+    let path = current.join("config.json");
+    for name in ["markers_merged.csv", "external.csv"] {
+        let external = previous.join(name);
+        let cfg = serde_json::json!({"data_file": external});
+        std::fs::write(&path, cfg.to_string()).unwrap();
+        let expected = if name == "markers_merged.csv" { current.join(name) } else { external };
+        assert_eq!(Config::open(path.clone()).data["data_file"], serde_json::json!(expected));
+    }
 }

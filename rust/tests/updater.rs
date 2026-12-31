@@ -174,10 +174,10 @@ fn extract_rejects_broken_archive() {
 #[test]
 fn protected_folders_are_skipped() {
     let files: Vec<PathBuf> = ["svinoponos.exe", "data/config.json", "Data/map/0_0.webp", "profiles/1.json", "update/x", "models/a.onnx",
-                               "x.dll.old", "data"]
+                               "x.dll.old", "data", "Profiles", "UPDATE"]
         .iter().map(PathBuf::from).collect();
     let got = updater::files_to_install(&files);
-    assert_eq!(got, vec![PathBuf::from("svinoponos.exe"), PathBuf::from("models/a.onnx"), PathBuf::from("data")]);
+    assert_eq!(got, vec![PathBuf::from("svinoponos.exe"), PathBuf::from("models/a.onnx")]);
 }
 
 // ------------------------------------------------------------ замена и откат
@@ -242,6 +242,33 @@ fn install_twice_overwrites_stale_old() {
     let files = release(&src);
     updater::install(&src, &prog, &files).unwrap();
     assert_eq!(fs::read(prog.join("svinoponos.exe.old")).unwrap(), b"old exe");
+}
+
+#[test]
+fn install_and_recovery_never_replace_user_directories_or_their_files() {
+    let t = tempfile::tempdir().unwrap();
+    let prog = t.path().join("prog");
+    let src = t.path().join("src");
+    program(&prog);
+    fs::create_dir_all(&src).unwrap();
+    for dir in ["data", "models"] {
+        fs::write(src.join(dir), b"file instead of directory").unwrap();
+        assert!(updater::install(&src, &prog, &[dir.into()]).is_err());
+        assert!(prog.join(dir).is_dir());
+    }
+    let upd = prog.join(updater::UPDATE_DIR);
+    fs::create_dir_all(&upd).unwrap();
+    fs::create_dir_all(prog.join("profiles")).unwrap();
+    fs::write(prog.join("data/config.json.new"), b"user draft").unwrap();
+    fs::write(prog.join("profiles/local.json.old"), b"user backup").unwrap();
+    fs::write(prog.join("data/points.old"), b"old markers").unwrap();
+    fs::write(upd.join("installing.txt"), "replacing\ndata/config.json\nprofiles/local.json\n").unwrap();
+    fs::write(upd.join("old_files.txt"), format!("profiles/local.json.old\n{}\n", prog.join("data/points.old").display())).unwrap();
+    assert_eq!(updater::cleanup(&prog), 0);
+    assert_eq!(fs::read(prog.join("data/config.json")).unwrap(), b"user config");
+    assert_eq!(fs::read(prog.join("data/config.json.new")).unwrap(), b"user draft");
+    assert_eq!(fs::read(prog.join("profiles/local.json.old")).unwrap(), b"user backup");
+    assert_eq!(fs::read(prog.join("data/points.old")).unwrap(), b"old markers");
 }
 
 #[test]

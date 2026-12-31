@@ -118,9 +118,12 @@ impl App {
                 }
             }
         }
-        egui::Panel::right("calib_side").exact_size(300.0).resizable(false).show_separator_line(false)
+        let side = if ui.available_width() < 640. {
+            egui::Panel::bottom("calib_bottom").exact_size((ui.available_height() * 0.48).min(342.))
+        } else { egui::Panel::right("calib_side").exact_size(300.0) };
+        side.resizable(false).show_separator_line(false)
             .frame(egui::Frame::new().inner_margin(egui::Margin { left: space::MD as i8, ..Default::default() }))
-            .show(ui, |ui| self.calibration_side(ui));
+            .show(ui, |ui| { egui::ScrollArea::vertical().auto_shrink([false,false]).show(ui, |ui| self.calibration_side(ui)); });
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.calibration_canvas(ui));
     }
 
@@ -297,8 +300,7 @@ impl App {
         if self.wizard.is_none() || self.tab == Tab::Calibration {
             return;
         }
-        let tiles = [paths::map_tiles_dir(), std::env::current_dir().unwrap_or_default().join("data").join("map")]
-            .iter().any(|d| d.join("0_0.webp").is_file() || d.join("0_0.png").is_file());
+        let tiles = crate::maplayout::MapLayout::scan(&paths::map_tiles_dir()).is_some();
         let calibrated = self.cfg.data["calibrated"].as_bool().unwrap_or(false);
         let imported = self.wizard == Some(1);
         let mut close = false;
@@ -309,7 +311,8 @@ impl App {
         let (h_collect, h_post) = (hk("collect"), hk("postpone"));
         let modal = egui::Modal::new(egui::Id::unique("wizard")).frame(theme::dialog_frame());
         let resp = modal.show(ctx, |ui| {
-            ui.set_width(640.0);
+            ui.set_width((ctx.content_rect().width()-64.).min(640.));
+            egui::ScrollArea::vertical().auto_shrink([false,true]).max_height(ctx.content_rect().height()-133.).show(ui, |ui| {
             theme::dialog_title(ui, icon::MAGIC_WAND, t!("Настроим за пару минут", "Set up in a couple of minutes"), color::ACTION_TEXT);
             ui.add(egui::Label::new(theme::muted(t!(
                 "SvinoPonos смотрит только на экран: мини-карту, UID и уведомления о наградах. Память игры не читается, \
@@ -322,20 +325,24 @@ impl App {
                 let mut clicked = false;
                 theme::card_frame().show(ui, |ui| {
                     ui.set_width(ui.available_width());
+                    let narrow = ui.available_width() < 455.;
                     ui.horizontal(|ui| {
                         let (r, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
                         let (bg, ink, t) = if done { (color::OK, Color32::from_rgb(0x0b, 0x1a, 0x12), "✓".to_string()) } else { (color::ACTION_INK, color::ACTION, n.to_string()) };
                         ui.painter().circle_filled(r.center(), 15.0, bg);
                         ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, t, theme::semibold(font::TITLE), ink);
                         ui.vertical(|ui| {
-                            ui.set_width(ui.available_width() - if button.is_some() { 130.0 } else { 0.0 });
+                            ui.set_width(ui.available_width() - if button.is_some() && !narrow { 130.0 } else { 0.0 });
                             ui.label(RichText::new(title).font(theme::semibold(font::TITLE)));
                             ui.add(egui::Label::new(theme::muted(text).size(font::SMALL)).wrap());
                         });
-                        if let Some(b) = button {
+                        if let Some(b) = button.filter(|_| !narrow) {
                             clicked = theme::button(ui, Kind::Secondary, b, Some(120.0)).clicked();
                         }
                     });
+                    if let Some(b) = button.filter(|_| narrow) {
+                        clicked = theme::button(ui, Kind::Secondary, b, Some(ui.available_width())).clicked();
+                    }
                 });
                 clicked
             };
@@ -345,10 +352,10 @@ impl App {
                      .to_owned()
                      + t!("Чтобы позже взять свежие точки: откройте три сайта ниже в своём браузере (Chrome, Яндекс, Opera GX, Edge, \
                            Firefox…), дождитесь загрузки карты и нажмите «Обновить…» — программа прочитает их из кэша браузера. \
-                           Сама программа на эти сайты не ходит. Позже то же самое — в меню «⋯ → Обновить точки из кэша браузеров…».",
+                           Сама программа на эти сайты не ходит. Позже то же самое — в разделе «Настройки → Профиль → Обновить точки из кэша браузеров…».",
                           "To get fresh markers later: open the three sites below in your browser (Chrome, Yandex, Opera GX, Edge, \
                            Firefox…), wait for the map to load and press Update…: the app reads them from the browser cache. \
-                           The app itself never visits these sites. Later, use “⋯ → Update points from browser cache…”.")),
+                           The app itself never visits these sites. Later, use “Settings → Profile → Update points from browser cache…”.")),
                  Some(t!("Обновить…", "Update…")));
             ui.indent("wizard_sites", |ui| super::markers_tab::site_links(ui));
             ui.add_space(space::XS);
@@ -362,12 +369,13 @@ impl App {
                           Some(t!("Перенести…", "Import…")));
             step(ui, 4, true, t!("Как играть", "How to play"),
                  &tf!("Игра — в режиме «Окно без рамки». Нажмите «▶ Старт» и вернитесь в игру. {h_collect} — взято, {h_post} — отложить \
-                       (меняются во вкладке «Горячие клавиши»), Ctrl+Z в окне — отменить. Сундуки отмечаются сами, когда рядом \
+                       (меняются во вкладке «Клавиши»), Ctrl+Z в окне — отменить. Сундуки отмечаются сами, когда рядом \
                        появляется уведомление о награде.",
                       "Run the game in borderless window mode. Press “▶ Start” and go back to the game. {h_collect}: collected, \
                        {h_post}: postpone (change them in the Hotkeys tab), Ctrl+Z in this window: undo. Chests are marked \
                        automatically when a reward notification appears nearby."),
                  None);
+            });
             ui.add_space(space::SM);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if theme::button(ui, Kind::Primary, t!("Готово", "Done"), Some(120.0)).clicked() {
@@ -379,7 +387,7 @@ impl App {
             self.open_calibration();
         }
         if update {
-            // окно обновления — поверх мастера нельзя: мастер закрывается, его можно открыть снова из меню «⋯»
+            // окно обновления — поверх мастера нельзя: мастер закрывается, его можно открыть снова из настроек интерфейса
             close = true;
             self.dialog = Some(super::markers_tab::Dialog::UpdateAsk);
         }
@@ -411,9 +419,8 @@ fn start_test(frame: Frame, uid: [f32; 4], circle: [f32; 3]) -> Receiver<Vec<(St
             Ok(None) => out.push((t!("UID: не прочитан", "UID: not read").into(), color::BAD)),
             Err(e) => out.push((format!("UID: {e}"), color::BAD)),
         }
-        let tiles = [paths::map_tiles_dir(), std::env::current_dir().unwrap_or_default().join("data").join("map")];
-        match tiles.iter().find(|d| d.join("0_0.webp").is_file() || d.join("0_0.png").is_file()).map(|d| Reference::load(d)) {
-            Some(Ok(reference)) => {
+        match Reference::load(&paths::map_tiles_dir()) {
+            Ok(reference) => {
                 let (cx, cy, rad) = (circle[0] as f64, circle[1] as f64, circle[2] as f64);
                 let pad = 18.0;
                 let x0 = ((cx - rad - pad) as i64).max(0);
@@ -424,14 +431,20 @@ fn start_test(frame: Frame, uid: [f32; 4], circle: [f32; 3]) -> Receiver<Vec<(St
                 let s = (w as f32 / REF_W).min(h as f32 / REF_H);
                 let mut loc = Locator::new(reference, Geometry::default());
                 loc.geometry.radius = rad as f32;
-                let res = loc.locate(&crop, (cx - x0 as f64) as f32, (cy - y0 as f64) as f32, s, None);
+                let (x, y) = ((cx - x0 as f64) as f32, (cy - y0 as f64) as f32);
+                let gray = crate::frame::Gray::from_frame(&crop);
+                let phase = crate::compass::phase(&gray, x * s, y * s, s);
+                let shift = crate::sewer::Offset::read(&paths::map_tiles_dir());
+                let res = crate::sewer::Tracker::new(loc, shift).locate(&gray, phase, x, y, s);
+                if res.pose.as_ref().is_some_and(|p| p.floor.is_some()) {
+                    out.push((res.status.clone(), color::OK));
+                }
                 match res.pose {
                     Some(p) => out.push((tf!("Позиция: {:.0}, {:.0}, камера {:.0}°, совпадение {:.2}", "Position: {:.0}, {:.0}, camera {:.0}°, match {:.2}", p.x, p.y, p.heading.unwrap_or(0.0), res.score), color::OK)),
                     None => out.push((tf!("Позиция: {}", "Position: {}", res.status), color::BAD)),
                 }
             }
-            Some(Err(e)) => out.push((tf!("Позиция: {e}", "Position: {e}"), color::WARN)),
-            None => out.push((t!("Позиция: нет карты (запустите import_data.py)", "Position: no map (run import_data.py)").into(), color::WARN)),
+            Err(e) => out.push((tf!("Позиция: {e}", "Position: {e}"), color::WARN)),
         }
         let _ = tx.send(out);
     });

@@ -74,33 +74,27 @@ impl App {
         let modal = egui::Modal::new(egui::Id::unique("map_wizard")).frame(theme::dialog_frame());
         let busy = matches!(state, MapWiz::Checking(..) | MapWiz::Preparing(..) | MapWiz::Applying(..));
         let resp = modal.show(ctx, |ui| {
-            ui.set_width(600.0);
+            ui.set_width((ctx.content_rect().width()-64.).min(600.));
+            theme::dialog_scroll(ui, std::mem::discriminant(&state), |ui| {
             theme::dialog_title(ui, icon::MAP_TRIFOLD, t!("Обновить карту с трекера", "Update the map from the tracker"), color::ACTION_TEXT);
             match &state {
                 MapWiz::Intro => {
                     ui.add(egui::Label::new(t!(
-                        "Если в игре выросла карта города, её можно перенести в программу с silverpalacetracker.com. \
-                         Программа сама на сайт не ходит: карту загружает ваш браузер, а программа берёт её из кэша браузера.",
-                        "If the city map grew in the game, you can bring it into the app from silverpalacetracker.com. \
-                         The app never visits the site itself: your browser loads the map, and the app takes it from the browser cache.")).wrap());
+                        "SvinoPonos возьмёт карту из кэша браузера. Программа сама не обращается к трекеру.",
+                        "SvinoPonos reads the map from your browser cache without contacting the tracker.")).wrap());
                     ui.add_space(space::SM);
                     step(ui, 1, t!("Откройте карту трекера", "Open the tracker map"), |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            crate::ui::link(ui, "silverpalacetracker.com/en/map", mapupdate::TRACKER_MAP_PAGE);
-                            ui.label(theme::muted(t!("— откроется в вашем браузере", "opens in your browser")));
-                        });
+                        crate::ui::link(ui, "silverpalacetracker.com/en/map", mapupdate::TRACKER_MAP_PAGE);
                         ui.add(egui::Label::new(theme::muted(t!(
-                            "Подойдут Google Chrome, Яндекс Браузер, Opera GX, Edge, Firefox (не в режиме инкогнито). \
-                             Дождитесь, пока город загрузится целиком; отдалите карту колёсиком, чтобы был виден весь город.",
-                            "Google Chrome, Yandex Browser, Opera GX, Edge or Firefox will do (not in incognito mode). \
-                             Wait until the whole city has loaded; zoom out with the wheel so that the whole city is visible.")).size(font::SMALL)).wrap());
+                            "Откройте ссылку в обычном окне Chrome, Яндекс Браузера, Opera GX, Edge или Firefox. \
+                             Отдалите карту и дождитесь загрузки всего города.",
+                            "Use a regular window in Chrome, Yandex Browser, Opera GX, Edge or Firefox. \
+                             Zoom out and wait for the whole city to load.")).size(font::SMALL)).wrap());
                     });
                     step(ui, 2, t!("Нажмите «Проверить кэш»", "Press Check cache"), |ui| {
                         ui.add(egui::Label::new(theme::muted(t!(
-                            "Программа найдёт карту в кэше браузера и сравнит её с картой программы. Если браузер только что \
-                             загрузил страницу, подождите полминуты: кэш записывается на диск не сразу.",
-                            "The app finds the map in the browser cache and compares it with its own. If the browser has just \
-                             loaded the page, wait half a minute: the cache is not written to disk at once.")).size(font::SMALL)).wrap());
+                            "SvinoPonos сравнит обе карты. Если страница только загрузилась, подождите 30 секунд перед проверкой.",
+                            "SvinoPonos will compare the maps. If the page just loaded, wait 30 seconds before checking.")).size(font::SMALL)).wrap());
                     });
                     ui.add_space(space::SM);
                     ui.horizontal(|ui| {
@@ -151,7 +145,7 @@ impl App {
                              Markers may end up in the wrong places.", o.score)).color(color::WARN));
                     }
                     ui.add_space(space::SM);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let label = if p.needs_shift() { t!("Перенести карту и сдвинуть точки", "Move the map and shift markers") } else { t!("Всё равно перенести", "Move it anyway") };
                         if theme::button(ui, Kind::Primary, label, None).clicked() {
                             next = Some(self.start_apply(p.clone()));
@@ -211,6 +205,7 @@ impl App {
                 MapWiz::Markers => self.markers_choice(ui, &mut next, &mut keep),
                 MapWiz::MarkersGuide(b) => self.markers_guide(ui, *b, &mut next, &mut keep),
             }
+            });
         });
         if busy {
             ctx.request_repaint_after(std::time::Duration::from_millis(150));

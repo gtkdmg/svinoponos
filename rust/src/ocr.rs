@@ -47,18 +47,17 @@ fn environment() -> Result<&'static ort::environment::Environment, String> {
     .map_err(Clone::clone)
 }
 
-/// Папка с моделями: models рядом с exe, затем rust/models при запуске из исходников, затем SVINOPONOS_MODELS.
+/// Явно заданную папку проверяем отдельно, иначе неполный комплект можно не заметить
+/// из-за копии моделей в дереве исходников.
 pub fn models_dir() -> Option<PathBuf> {
-    let mut c = vec![crate::paths::program_dir().join("models")];
+    let complete = |d: &PathBuf| d.join(DET_MODEL).is_file() && d.join(REC_MODEL).is_file();
     if let Some(p) = std::env::var_os("SVINOPONOS_MODELS") {
-        c.insert(0, PathBuf::from(p));
+        return Some(PathBuf::from(p)).filter(complete);
     }
     // запуск из исходников: target/release/<exe> или target/release/deps/<тест> → rust/models
     // (без вшитого пути к папке проекта — в exe не должно оставаться имени пользователя)
     let prog = crate::paths::program_dir();
-    c.push(prog.join("..").join("..").join("models"));
-    c.push(prog.join("..").join("..").join("..").join("models"));
-    c.into_iter().find(|d| d.join(REC_MODEL).is_file())
+    [prog.join("models"), prog.join("../../models"), prog.join("../../../models")].into_iter().find(complete)
 }
 
 /// Рамка строки в координатах кадра.
@@ -97,7 +96,7 @@ fn session(path: &Path, threads: usize) -> Result<Session, String> {
 
 impl Ocr {
     pub fn new(threads: usize) -> Result<Ocr, String> {
-        let dir = models_dir().ok_or(crate::t!("не найдены модели распознавания (папка models рядом с программой)", "recognition models not found (the models folder next to the program)"))?;
+        let dir = models_dir().ok_or(crate::t!("нужны обе модели распознавания в папке models или SVINOPONOS_MODELS", "both recognition models are required in models or SVINOPONOS_MODELS"))?;
         let det = session(&dir.join(DET_MODEL), threads)?;
         let rec = session(&dir.join(REC_MODEL), threads)?;
         let character = rec

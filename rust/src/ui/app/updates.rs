@@ -24,12 +24,23 @@ pub(super) enum Upd {
     /// «Проверять обновления на GitHub?» — ещё не ответили
     Consent,
     /// идёт проверка; manual — нажали «Проверить сейчас» (показываем ход и итог)
-    Checking { rx: Receiver<Result<Release, String>>, manual: bool },
+    Checking {
+        rx: Receiver<Result<Release, String>>,
+        manual: bool,
+    },
     UpToDate,
     Available(Release),
     /// скачивание и установка
-    Working { rx: Receiver<Result<PathBuf, String>>, prog: Arc<Progress>, stage: Arc<Mutex<&'static str>>, version: String },
-    Failed { msg: String, page: Option<String> },
+    Working {
+        rx: Receiver<Result<PathBuf, String>>,
+        prog: Arc<Progress>,
+        stage: Arc<Mutex<&'static str>>,
+        version: String,
+    },
+    Failed {
+        msg: String,
+        page: Option<String>,
+    },
 }
 
 #[derive(Default)]
@@ -104,13 +115,17 @@ impl App {
         let _ = self.cfg.set_updates("check", json!(on));
     }
 
-    /// Пункты меню «⋯».
+    /// Управление обновлениями в настройках интерфейса.
     pub(super) fn updates_menu(&mut self, ui: &mut egui::Ui) {
         let mut on = self.cfg.updates_check() == Some(true);
-        if ui.checkbox(&mut on, t!("Проверять обновления при запуске", "Check for updates at startup"))
-            .on_hover_text(t!("Раз в сутки спрашивать у GitHub (api.github.com), нет ли новой версии",
-                              "Once a day ask GitHub (api.github.com) whether a new version is out"))
-            .changed() {
+        ui.label(theme::muted(tf!("Версия {}", "Version {}", updater::current_version())));
+        if theme::switch(ui, &mut on, t!("Проверять обновления при запуске", "Check for updates at startup"))
+            .on_hover_text(t!(
+                "Раз в сутки спрашивать у GitHub (api.github.com), нет ли новой версии",
+                "Once a day ask GitHub (api.github.com) whether a new version is out"
+            ))
+            .changed()
+        {
             self.set_update_check(on);
             if on {
                 // включили — проверим при следующем запуске; сейчас — только если давно не проверяли
@@ -121,8 +136,11 @@ impl App {
             }
         }
         let busy = matches!(self.upd.state, Upd::Checking { .. } | Upd::Working { .. });
-        if ui.add_enabled(!busy, egui::Button::new(tf!("Проверить обновления сейчас (у вас {})", "Check for updates now (you have {})",
-                                                       updater::current_version()))).clicked() {
+        if ui.add_enabled_ui(!busy, |ui| {
+            theme::button_icon(ui, Kind::Secondary, icon::ARROWS_CLOCKWISE,
+                t!("Проверить обновления сейчас", "Check for updates now"), Some(ui.available_width())).clicked()
+        }).inner
+        {
             self.start_check(&ui.ctx().clone(), true);
             ui.close();
         }
@@ -137,7 +155,9 @@ impl App {
         // пока меняются файлы программы, окно не закрываем (крестик, Alt+F4): прерванная замена
         // доводится при следующем запуске, но лучше её не прерывать вовсе
         if let Upd::Working { prog, .. } = &self.upd.state
-            && prog.installing() && ctx.input(|i| i.viewport().close_requested()) {
+            && prog.installing()
+            && ctx.input(|i| i.viewport().close_requested())
+        {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             crate::perf::log("обновление: закрытие окна отложено до конца замены файлов");
         }
@@ -154,17 +174,20 @@ impl App {
             Upd::Checking { manual, .. } => manual,
             _ => true,
         };
-        if !shown || self.dialog.is_some() || self.wizard.is_some() || self.mapwiz.is_some() {
+        if !shown || self.next_open || self.dialog.is_some() || self.wizard.is_some() || self.mapwiz.is_some() {
             return;
         }
         let state = std::mem::take(&mut self.upd.state);
         let modal = egui::Modal::new(egui::Id::unique("updates")).frame(theme::dialog_frame());
         let mut next: Option<Upd> = None;
         let resp = modal.show(ctx, |ui| {
+            let max_width = ctx.content_rect().width() - 64.;
+            ui.set_max_width(max_width.min(560.));
+            let mut contents = |ui: &mut egui::Ui| {
             match &state {
                 Upd::Idle => {}
                 Upd::Consent => {
-                    ui.set_max_width(500.0);
+                    ui.set_max_width(max_width.min(500.0));
                     theme::dialog_title(ui, icon::CLOUD_ARROW_DOWN, t!("Проверять обновления на GitHub?", "Check for updates on GitHub?"), color::ACTION_TEXT);
                     ui.add(egui::Label::new(t!(
                         "Программа может раз в сутки при запуске узнавать, не вышла ли новая версия. Для этого она обратится \
@@ -176,11 +199,11 @@ impl App {
                     ui.add_space(space::XS);
                     ui.add(egui::Label::new(theme::muted(t!(
                         "Без вашего согласия программа в интернет не ходит. Обновление ставится только по кнопке «Обновить». \
-                         Решение можно поменять в меню «⋯».",
+                         Решение можно поменять в разделе «Настройки → Интерфейс».",
                         "Without your consent the app never goes online. An update is installed only when you press “Update”. \
-                         You can change this later in the “⋯” menu."))).wrap());
+                         You can change this later in Settings → Interface."))).wrap());
                     ui.add_space(space::SM);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if theme::button(ui, Kind::Primary, t!("Да, проверять", "Yes, check"), None).clicked() {
                             self.set_update_check(true);
                             self.start_check(ctx, false);
@@ -193,15 +216,15 @@ impl App {
                     });
                 }
                 Upd::Checking { .. } => {
-                    ui.set_width(380.0);
+                    ui.set_width(max_width.min(380.0));
                     theme::dialog_title(ui, icon::ARROWS_CLOCKWISE, t!("Проверка обновлений", "Checking for updates"), color::ACTION_TEXT);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.spinner();
                         ui.label(t!("Спрашиваю GitHub…", "Asking GitHub…"));
                     });
                 }
                 Upd::UpToDate => {
-                    ui.set_max_width(420.0);
+                    ui.set_max_width(max_width.min(420.0));
                     theme::dialog_title(ui, icon::CHECK_CIRCLE, t!("Обновлений нет", "No updates"), color::OK);
                     ui.label(tf!("У вас последняя версия: {}.", "You have the latest version: {}.", updater::current_version()));
                     ui.add_space(space::SM);
@@ -210,7 +233,7 @@ impl App {
                     }
                 }
                 Upd::Available(rel) => {
-                    ui.set_max_width(560.0);
+                    ui.set_max_width(max_width.min(560.0));
                     theme::dialog_title(ui, icon::CLOUD_ARROW_DOWN, &tf!("Вышла версия {}", "Version {} is out", rel.version), color::ACTION_TEXT);
                     ui.label(theme::muted(tf!("У вас {}.", "You have {}.", updater::current_version())));
                     let body = updater::short_body(&rel.body, updater::BODY_LIMIT);
@@ -218,7 +241,9 @@ impl App {
                         ui.add_space(space::XS);
                         theme::card_frame().show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                            // В низком окне прокручиваем описание релиза, сохраняя место для действий.
+                            let notes_height = (ctx.content_rect().height() - 420.0).clamp(96.0, 260.0);
+                            egui::ScrollArea::vertical().max_height(notes_height).show(ui, |ui| {
                                 ui.add(egui::Label::new(RichText::new(body).size(font::SMALL + 1.0)).wrap());
                             });
                         });
@@ -235,7 +260,7 @@ impl App {
                                                   z.name, z.size as f64 / 1048576.0)).size(font::SMALL));
                     }
                     ui.add_space(space::SM);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let can = cfg!(windows) && rel.zip.is_some() && rel.sha256.is_some();
                         if can {
                             if theme::button(ui, Kind::Primary, t!("Обновить", "Update"), None).clicked() {
@@ -256,10 +281,10 @@ impl App {
                     });
                 }
                 Upd::Working { prog, stage, version, .. } => {
-                    ui.set_width(440.0);
+                    ui.set_width(max_width.min(440.0));
                     theme::dialog_title(ui, icon::ARROWS_CLOCKWISE, &tf!("Обновление до {version}", "Updating to {version}"), color::ACTION_TEXT);
                     let st = *stage.lock().unwrap();
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.spinner();
                         ui.label(st);
                     });
@@ -284,11 +309,11 @@ impl App {
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
                 }
                 Upd::Failed { msg, page } => {
-                    ui.set_max_width(520.0);
+                    ui.set_max_width(max_width.min(520.0));
                     theme::dialog_title(ui, icon::WARNING, t!("Обновление не удалось", "Update failed"), color::BAD);
                     ui.add(egui::Label::new(msg.as_str()).wrap());
                     ui.add_space(space::SM);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if let Some(p) = page.as_ref().filter(|p| !p.is_empty()) {
                             if theme::button(ui, Kind::Secondary, t!("Открыть страницу релиза", "Open the release page"), None).clicked() {
                                 open_url(p);
@@ -300,6 +325,12 @@ impl App {
                         }
                     });
                 }
+            }
+            };
+            if matches!(&state, Upd::Consent) {
+                contents(ui);
+            } else {
+                theme::dialog_scroll(ui, std::mem::discriminant(&state), contents);
             }
         });
         // Esc / щелчок мимо: «Позже» для предложения, закрыть для итогов; согласие и работа не закрываются
@@ -353,8 +384,10 @@ impl App {
                             Upd::Idle
                         }
                         Err(e) => Upd::Failed {
-                            msg: tf!("Обновление установлено, но новую версию не удалось запустить ({e}). Закройте программу и откройте её снова.",
-                                     "The update is installed but the new version could not be started ({e}). Close the app and open it again."),
+                            msg: tf!(
+                                "Обновление установлено, но новую версию не удалось запустить ({e}). Закройте программу и откройте её снова.",
+                                "The update is installed but the new version could not be started ({e}). Close the app and open it again."
+                            ),
                             page: None,
                         },
                     },

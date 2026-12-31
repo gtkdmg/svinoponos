@@ -62,12 +62,19 @@ pub struct Profile {
     pub history: Vec<Value>,
     /// настройки, привязанные к профилю
     pub settings: Map<String, Value>,
+    read_error: Option<std::io::ErrorKind>,
     undo: Vec<Change>,
     redo: Vec<Change>,
 }
 
 fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     paths::write_atomic(path, text.as_bytes())
+}
+
+fn parse_state<'a>(key: &str, value: &'a Value) -> Option<(i64, &'a str)> {
+    let id = key.trim().parse().ok()?;
+    let status = value.as_str()?;
+    STATUSES.contains(&status).then_some((id, status))
 }
 
 impl Profile {
@@ -84,6 +91,7 @@ impl Profile {
             states: BTreeMap::new(),
             history: Vec::new(),
             settings: Map::new(),
+            read_error: None,
             undo: Vec::new(),
             redo: Vec::new(),
         };
@@ -92,28 +100,37 @@ impl Profile {
     }
 
     pub fn load(&mut self) {
-        if !self.path.exists() {
-            return;
-        }
-        let raw = std::fs::read_to_string(&self.path)
-            .map_err(|e| e.to_string())
-            .and_then(|t| serde_json::from_str::<Value>(&t).map_err(|e| e.to_string()));
-        let raw = match raw {
-            Ok(v) => v,
-            Err(_) => {
-                // повреждённый файл не затираем: копия рядом, начинаем пустой журнал
-                let broken = self.path.with_extension(format!("broken-{}.json", stamp()));
-                let _ = std::fs::copy(&self.path, broken);
+        self.read_error = None;
+        let bytes = match std::fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                self.read_error = Some(e.kind());
                 return;
             }
         };
+        let raw = match paths::parse_json(&bytes) {
+            Ok(v) => v,
+            Err(_) => {
+                // повреждённый файл не затираем: копия рядом, начинаем пустой журнал
+                let broken = paths::unique_path(self.path.with_extension(format!("broken-{}.json", stamp())));
+                if let Err(e) = paths::write_atomic(&broken, &bytes) {
+                    self.read_error = Some(e.kind());
+                }
+                return;
+            }
+        };
+        self.load_data(&raw);
+    }
+
+    fn load_data(&mut self, raw: &Value) {
         self.states = raw["states"]
             .as_object()
             .map(|m| {
                 m.iter()
                     .filter_map(|(k, v)| {
-                        let s = v.as_str()?;
-                        (STATUSES.contains(&s) && s != "remaining").then(|| Some((k.trim().parse().ok()?, s.to_string())))?
+                        let (id, status) = parse_state(k, v)?;
+                        (status != "remaining").then(|| (id, status.to_owned()))
                     })
                     .collect()
             })
@@ -125,6 +142,12 @@ impl Profile {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
+        if let Some(kind) = self.read_error {
+            return Err(std::io::Error::new(kind, crate::t!(
+                "Не удалось прочитать журнал. Проверьте доступ и перезапустите программу.",
+                "Could not read progress. Check file access and restart the app."
+            )));
+        }
         let states: Map<String, Value> = self.states.iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
         let skip = self.history.len().saturating_sub(HISTORY_LIMIT);
         let data = json!({
@@ -149,17 +172,25 @@ impl Profile {
 
     /// Кнопка «Копия».
     pub fn backup(&self) -> std::io::Result<PathBuf> {
+        self.backup_preserving(None)
+    }
+
+    fn backup_preserving(&self, selected: Option<&Path>) -> std::io::Result<PathBuf> {
         self.save()?;
         let dest = self.backups_dir();
         std::fs::create_dir_all(&dest)?;
         let target = paths::unique_path(dest.join(format!("{}-{}.json", self.uid, stamp())));
-        std::fs::copy(&self.path, &target)?;
-        let mut old = self.backups();
-        old.reverse(); // по возрастанию
-        if old.len() > MAX_BACKUPS {
-            for extra in &old[..old.len() - MAX_BACKUPS] {
-                let _ = std::fs::remove_file(extra);
-            }
+        paths::write_atomic(&target, &std::fs::read(&self.path)?)?;
+        // При восстановлении оставляем и выбранную копию, и снимок до отката.
+        let copies = self.backups();
+        let excess = copies.len().saturating_sub(MAX_BACKUPS);
+        for extra in copies
+            .iter()
+            .rev()
+            .filter(|p| p.as_path() != target && Some(p.as_path()) != selected)
+            .take(excess)
+        {
+            let _ = std::fs::remove_file(extra);
         }
         Ok(target)
     }
@@ -184,15 +215,38 @@ impl Profile {
     }
 
     pub fn restore(&mut self, backup: &Path) -> std::io::Result<()> {
-        self.backup()?; // текущее тоже сохраняем, чтобы восстановление можно было откатить
+        // Сначала читаем и проверяем выбранный журнал. При ошибке ротация не нужна.
+        let bytes = std::fs::read(backup)?;
+        let data = paths::parse_json(&bytes)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        // Пока был открыт список копий, распознавание UID могло сменить профиль.
+        // В старых журналах UID отсутствует либо хранится числом.
+        if let Some(uid) = data.get("uid").filter(|uid| !uid.is_null())
+            && uid.as_str() != Some(self.uid.as_str())
+            && !uid.as_u64().is_some_and(|id| id.to_string() == self.uid)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                crate::t!("Эта копия относится к другому профилю", "This backup belongs to a different profile"),
+            ));
+        }
+        // При обычной загрузке читаем всё, что уцелело. При восстановлении
+        // нельзя молча заменить рабочий журнал неполным набором отметок.
+        let valid = data["states"].as_object().is_some_and(|states| {
+            states.iter().all(|(key, value)| parse_state(key, value).is_some())
+        });
+        if !valid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                crate::t!("В копии нет журнала отметок или он повреждён", "Marker states are missing or invalid in this backup"),
+            ));
+        }
+        self.backup_preserving(Some(backup))?;
         // через надёжную запись: сбой посередине не оставит профиль обрезанным
-        paths::write_atomic(&self.path, &std::fs::read(backup)?)?;
+        paths::write_atomic(&self.path, &bytes)?;
         self.undo.clear();
         self.redo.clear();
-        self.states.clear();
-        self.history.clear();
-        self.settings.clear();
-        self.load();
+        self.load_data(&data);
         Ok(())
     }
 
@@ -208,6 +262,19 @@ impl Profile {
         }
     }
 
+    /// Не оставляем отметку в памяти, если запись на диск не удалась. Иначе
+    /// следующая попытка вернёт «уже отмечено», хотя на диске старый журнал.
+    fn persist_change(&mut self, id: i64, status: &str, entry: Option<Value>) -> std::io::Result<()> {
+        let old = self.status(id).to_owned();
+        let size = self.history.len();
+        self.apply(id, status);
+        self.history.extend(entry);
+        self.save().inspect_err(|_| {
+            self.apply(id, &old);
+            self.history.truncate(size);
+        })
+    }
+
     /// true — статус поменялся (и записан на диск).
     pub fn set_status(&mut self, id: i64, status: &str, record: bool) -> Result<bool, String> {
         if !STATUSES.contains(&status) {
@@ -217,18 +284,19 @@ impl Profile {
         if old == status {
             return Ok(false);
         }
-        self.apply(id, status);
         if record {
-            let ch = Change { marker_id: id, old: old.clone(), new: status.into(), at: now_iso() };
-            self.history.push(json!({"id": id, "from": old, "to": status, "at": ch.at}));
+            let ch = Change { marker_id: id, old, new: status.into(), at: now_iso() };
+            let entry = json!({"id": id, "from": ch.old, "to": status, "at": ch.at});
+            self.persist_change(id, status, Some(entry)).map_err(|e| e.to_string())?;
             self.undo.push(ch);
             if self.undo.len() > UNDO_LIMIT {
                 let n = self.undo.len() - UNDO_LIMIT;
                 self.undo.drain(..n);
             }
             self.redo.clear();
+        } else {
+            self.persist_change(id, status, None).map_err(|e| e.to_string())?;
         }
-        self.save().map_err(|e| e.to_string())?;
         Ok(true)
     }
 
@@ -243,6 +311,8 @@ impl Profile {
         };
         let now = now_iso();
         let mut n = 0;
+        let previous = self.states.clone();
+        let size = self.history.len();
         for (id, st) in changes {
             let old = self.status(*id).to_string();
             if *st == old || rank(st) < rank(&old) {
@@ -252,24 +322,27 @@ impl Profile {
             self.history.push(json!({"id": id, "from": old, "to": st, "at": now, "import": source}));
             n += 1;
         }
-        self.save()?;
+        self.save().inspect_err(|_| {
+            self.states = previous;
+            self.history.truncate(size);
+        })?;
         Ok(n)
     }
 
     pub fn undo(&mut self) -> Option<Change> {
-        let ch = self.undo.pop()?;
-        self.apply(ch.marker_id, &ch.old.clone());
-        self.history.push(json!({"id": ch.marker_id, "from": ch.new, "to": ch.old, "at": now_iso(), "undo": true}));
+        let ch = self.undo.last()?.clone();
+        let entry = json!({"id": ch.marker_id, "from": ch.new, "to": ch.old, "at": now_iso(), "undo": true});
+        self.persist_change(ch.marker_id, &ch.old, Some(entry)).ok()?;
+        self.undo.pop();
         self.redo.push(ch.clone());
-        let _ = self.save();
         Some(ch)
     }
 
     pub fn redo(&mut self) -> Option<Change> {
-        let ch = self.redo.pop()?;
-        self.apply(ch.marker_id, &ch.new.clone());
+        let ch = self.redo.last()?.clone();
+        self.persist_change(ch.marker_id, &ch.new, None).ok()?;
+        self.redo.pop();
         self.undo.push(ch.clone());
-        let _ = self.save();
         Some(ch)
     }
 

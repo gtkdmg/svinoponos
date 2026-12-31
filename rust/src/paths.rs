@@ -5,6 +5,11 @@ use std::sync::OnceLock;
 
 pub const APP_FOLDER: &str = "SvinoPonos";
 
+/// Старые файлы могли быть сохранены редактором Windows в UTF-8 с BOM.
+pub(crate) fn parse_json(bytes: &[u8]) -> serde_json::Result<serde_json::Value> {
+    serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
+}
+
 fn root() -> PathBuf {
     let home = || std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
@@ -103,7 +108,9 @@ pub struct Migration {
     pub to: PathBuf,
     /// сколько файлов скопировано
     pub copied: usize,
-    /// что не удалось (программа при этом работает дальше)
+    /// Если перенос прервался, нельзя запускаться с пустым журналом вместо старого.
+    pub incomplete: bool,
+    /// Неудачная запись самой записки не мешает работе с уже перенесёнными данными.
     pub errors: Vec<String>,
 }
 
@@ -199,9 +206,20 @@ pub fn migration_source(legacy: &Path, new: &Path) -> Option<MigrationSource> {
 /// записку с новым адресом: по ней следующая распакованная копия найдёт самые свежие данные.
 pub fn migrate_from(src: &Path, legacy: &Path, new: &Path) -> Migration {
     let mut m = Migration { from: src.to_path_buf(), to: new.to_path_buf(), ..Migration::default() };
+    // config.json служит признаком завершённого переноса. Публикуем его последним,
+    // чтобы после сбоя можно было повторить перенос из той же папки.
     copy_tree(src, new, true, &mut m);
-    repoint_config(src, new, &mut m);
-    write_moved_note(legacy, new, &mut m);
+    if m.errors.is_empty() {
+        match copy_config(src, new) {
+            Ok(true) => m.copied += 1,
+            Ok(false) => {}
+            Err(e) => m.errors.push(format!("{}: {e}", src.join("config.json").display())),
+        }
+    }
+    m.incomplete = !m.errors.is_empty();
+    if !m.incomplete {
+        write_moved_note(legacy, new, &mut m);
+    }
     m
 }
 
@@ -213,7 +231,7 @@ fn write_moved_note(legacy: &Path, new: &Path, m: &mut Migration) {
          Эту папку можно удалить, если новая версия работает. / You can delete this folder once the new version works.\r\n"
     );
     let note = legacy.join(MOVED_NOTE);
-    if let Err(e) = std::fs::create_dir_all(legacy).and_then(|_| std::fs::write(&note, text)) {
+    if let Err(e) = std::fs::create_dir_all(legacy).and_then(|_| write_atomic(&note, text.as_bytes())) {
         m.errors.push(format!("{}: {e}", note.display()));
     }
 }
@@ -255,19 +273,34 @@ pub fn migrate_legacy(old: &Path, new: &Path) -> Option<Migration> {
 
 /// В перенесённом config.json путь к базе точек мог указывать в старую папку — переводим в новую,
 /// иначе программа так и читала бы старую базу.
-fn repoint_config(old: &Path, new: &Path, m: &mut Migration) {
-    let cfg = new.join("config.json");
-    let Ok(text) = std::fs::read_to_string(&cfg) else { return };
-    let Ok(mut v) = serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}')) else { return };
-    let Some(rel) = v.get("data_file").and_then(|p| p.as_str()).and_then(|p| Path::new(p).strip_prefix(old).ok().map(Path::to_path_buf))
-    else {
-        return;
-    };
-    v["data_file"] = serde_json::Value::String(new.join(rel).to_string_lossy().to_string());
-    let out = serde_json::to_string_pretty(&v).unwrap_or(text);
-    if let Err(e) = std::fs::write(&cfg, out) {
-        m.errors.push(format!("{}: {e}", cfg.display()));
+fn copy_config(old: &Path, new: &Path) -> std::io::Result<bool> {
+    let src = old.join("config.json");
+    let dst = new.join("config.json");
+    if !src.try_exists()? || dst.is_file() {
+        return Ok(false);
     }
+    let mut bytes = std::fs::read(src)?;
+    if let Ok(mut v) = parse_json(&bytes)
+        && let Some(file) = v["data_file"].as_str()
+        && let Ok(rel) = Path::new(file).strip_prefix(old)
+    {
+        v["data_file"] = serde_json::Value::String(new.join(rel).to_string_lossy().to_string());
+        bytes = serde_json::to_vec_pretty(&v).map_err(std::io::Error::other)?;
+    }
+    write_atomic(&dst, &bytes)?;
+    Ok(true)
+}
+
+/// Оборванная копия профиля или карты не должна при повторе считаться готовой.
+fn copy_complete(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut input = std::fs::File::open(src)?;
+    let tmp = unique_path(dst.with_added_extension("copying"));
+    let mut output = std::fs::File::create_new(&tmp)?;
+    let result = std::io::copy(&mut input, &mut output).and_then(|_| output.sync_all());
+    drop(output);
+    result.and_then(|_| std::fs::rename(&tmp, dst)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 /// Рекурсивное копирование без перезаписи; ошибки складываются в m.errors.
@@ -283,24 +316,32 @@ fn copy_tree(src: &Path, dst: &Path, top: bool, m: &mut Migration) {
             return;
         }
     };
-    for e in rd.filter_map(Result::ok) {
+    for entry in rd {
+        let e = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                m.errors.push(format!("{}: {e}", src.display()));
+                continue;
+            }
+        };
         let name = e.file_name();
-        if top && name == MOVED_NOTE {
+        if top && (name == MOVED_NOTE || name == "config.json" || cfg!(windows) && name.eq_ignore_ascii_case("config.json")) {
             continue;
         }
         let (from, to) = (e.path(), dst.join(&name));
         match e.file_type() {
             Ok(t) if t.is_dir() => copy_tree(&from, &to, false, m),
             Ok(t) if t.is_file() => {
-                if to.exists() {
+                if to.is_file() {
                     continue;
                 }
-                match std::fs::copy(&from, &to) {
-                    Ok(_) => m.copied += 1,
+                match copy_complete(&from, &to) {
+                    Ok(()) => m.copied += 1,
                     Err(e) => m.errors.push(format!("{}: {e}", from.display())),
                 }
             }
-            _ => {} // ссылки и прочее не переносим
+            Err(e) => m.errors.push(format!("{}: {e}", from.display())),
+            Ok(_) => {} // ссылки и прочее не переносим
         }
     }
 }
@@ -333,16 +374,15 @@ fn dedup_dirs(dirs: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
 }
 
 /// Где искать файлы данных, по порядку: папка данных (обновлённая база), папка программы и data рядом
-/// с ней, текущая папка и её data; в переносном режиме в конце — прежняя папка
-/// (на случай, если переезд не удался). Каждая папка — один раз.
+/// с ней, текущая папка и её data. После отказа от переноса прежнюю папку
+/// не ищем: при обновлении карты программа сдвигает точки в найденном CSV.
 pub fn data_search_dirs() -> Vec<PathBuf> {
+    if env_home().is_some() {
+        return vec![app_dir()];
+    }
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let prog = program_dir();
-    let mut dirs = vec![app_dir(), prog.clone(), prog.join(DATA_FOLDER), cwd.clone(), cwd.join(DATA_FOLDER)];
-    if is_portable() {
-        dirs.push(legacy_dir());
-    }
-    dedup_dirs(dirs)
+    dedup_dirs([app_dir(), prog.clone(), prog.join(DATA_FOLDER), cwd.clone(), cwd.join(DATA_FOLDER)])
 }
 
 /// Ищет файл в папках data_search_dirs.
@@ -365,12 +405,18 @@ fn count_tiles(d: &Path) -> usize {
 /// (карта может только расти), иначе data/map рядом с программой.
 pub fn map_tiles_dir() -> PathBuf {
     let mine = map_tiles_write_dir();
-    if count_tiles(&mine) >= BUNDLED_TILES.len() {
+    if env_home().is_some() || count_tiles(&mine) >= BUNDLED_TILES.len() {
         return mine;
     }
     let near = program_dir().join(DATA_FOLDER).join("map");
     if near != mine && count_tiles(&near) >= BUNDLED_TILES.len() {
         return near;
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let map = cwd.join(DATA_FOLDER).join("map");
+        if map != mine && count_tiles(&map) >= BUNDLED_TILES.len() {
+            return map;
+        }
     }
     mine
 }
@@ -413,7 +459,7 @@ pub const BUNDLED_TILES: &[(&str, &[u8])] = &[
 pub fn ensure_bundled_data() -> Vec<&'static str> {
     let mut done = vec![];
     if find_data_file("markers_merged.csv").is_none() && find_data_file("markers_cleaned.csv").is_none() {
-        if std::fs::write(app_dir().join("markers_merged.csv"), BUNDLED_MARKERS).is_ok() {
+        if write_atomic(&app_dir().join("markers_merged.csv"), BUNDLED_MARKERS).is_ok() {
             done.push("markers_merged.csv");
         }
     }
@@ -424,7 +470,7 @@ pub fn ensure_bundled_data() -> Vec<&'static str> {
             for (name, bytes) in BUNDLED_TILES {
                 let p = dir.join(name);
                 if !p.is_file() {
-                    ok &= std::fs::write(&p, bytes).is_ok();
+                    ok &= write_atomic(&p, bytes).is_ok();
                 }
             }
             if ok {
@@ -525,6 +571,34 @@ mod tests {
         assert!(!new.join(MOVED_NOTE).exists());
         // второй раз не переезжаем: config.json уже есть
         assert!(migrate_legacy(&old, &new).is_none());
+    }
+
+    #[test]
+    fn failed_migration_preserves_previous_source_and_can_retry() {
+        let t = tempfile::tempdir().unwrap();
+        let legacy = t.path().join("legacy");
+        let old = t.path().join("previous").join(DATA_FOLDER);
+        let new = t.path().join("next").join(DATA_FOLDER);
+        put(&legacy.join(MOVED_NOTE), &format!("moved:\r\n{}\r\n", old.display()));
+        put(&old.join("config.json"), "{}");
+        put(&old.join("profiles/local.json"), "progress");
+        put(&old.join("map/0_0.webp"), "tile");
+        // Помеха на пути папки профилей имитирует отказ в создании папки.
+        put(&new.join("profiles"), "conflict");
+        let m = migrate_from(&old, &legacy, &new);
+        assert!(m.incomplete && !m.errors.is_empty());
+        assert_eq!(moved_target(&legacy).as_deref(), Some(old.as_path()));
+        assert!(!new.join("config.json").exists());
+        assert_eq!(std::fs::read_to_string(new.join("profiles")).unwrap(), "conflict");
+        assert_eq!(std::fs::read_to_string(old.join("profiles/local.json")).unwrap(), "progress");
+        std::fs::remove_file(new.join("profiles")).unwrap();
+        let source = migration_source(&legacy, &new).unwrap();
+        assert_eq!(source.from, old);
+        let m = migrate_from(&source.from, &legacy, &new);
+        assert!(!m.incomplete && m.errors.is_empty());
+        assert_eq!(moved_target(&legacy).as_deref(), Some(new.as_path()));
+        assert_eq!(std::fs::read_to_string(new.join("profiles/local.json")).unwrap(), "progress");
+        assert_eq!(std::fs::read_to_string(new.join("map/0_0.webp")).unwrap(), "tile");
     }
 
     #[test]

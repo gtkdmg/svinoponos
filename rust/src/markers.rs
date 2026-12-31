@@ -12,7 +12,7 @@ pub const SEWER_PREFIX: &str = "Канализация · ";
 /// в фильтры по умолчанию (navigation.statuses) не входит, поэтому в маршруты не попадает.
 pub const KNOWN_STATUSES: [&str; 7] = ["verified", "community", "disputed", "waiting", "site", "unknown", "removed_on_tracker"];
 /// `tracker_id` — номер точки трекера (колонка появилась позже; в старых csv её нет).
-pub const EXTRA_COLUMNS: [&str; 5] = ["sources", "gg_id", "wiki_id", "street", "tracker_id"];
+pub const EXTRA_COLUMNS: [&str; 6] = ["sources", "gg_id", "wiki_id", "street", "tracker_id", "sewer_floor"];
 
 pub const CHEST_TYPES: [i64; 5] = [1, 2, 3, 4, 16];
 pub const SAFE_TYPES: [i64; 1] = [5];

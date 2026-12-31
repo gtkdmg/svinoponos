@@ -85,6 +85,7 @@ impl HiddenTargets {
 pub struct Config {
     pub path: PathBuf,
     pub data: Value,
+    read_error: Option<std::io::ErrorKind>,
 }
 
 impl Config {
@@ -94,20 +95,26 @@ impl Config {
     }
 
     pub fn open(path: PathBuf) -> Config {
-        let mut c = Config { path, data: defaults() };
+        let mut c = Config { path, data: defaults(), read_error: None };
         c.load();
         c
     }
 
     pub fn load(&mut self) {
-        if !self.path.exists() {
-            let _ = self.save();
-            return;
-        }
-        let parsed = std::fs::read_to_string(&self.path)
-            .map_err(|e| e.to_string())
-            .and_then(|t| serde_json::from_str::<Value>(&t).map_err(|e| e.to_string()));
-        match parsed {
+        self.read_error = None;
+        let bytes = match std::fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let _ = self.save();
+                return;
+            }
+            // Блокировка файла не означает, что настройки повреждены.
+            Err(e) => {
+                self.read_error = Some(e.kind());
+                return;
+            }
+        };
+        match paths::parse_json(&bytes) {
             Ok(user) if user.is_object() => {
                 let defs = defaults();
                 self.data = merge(&defs, &user);
@@ -128,10 +135,13 @@ impl Config {
             }
             _ => {
                 // файл повреждён: откладываем его в сторону и начинаем с настроек по умолчанию
-                let bad = self.path.with_extension("broken.json");
-                let _ = std::fs::rename(&self.path, bad);
+                let bad = paths::unique_path(self.path.with_extension("broken.json"));
                 self.data = defaults();
-                let _ = self.save();
+                if let Err(e) = std::fs::rename(&self.path, bad) {
+                    self.read_error = Some(e.kind());
+                } else {
+                    let _ = self.save();
+                }
             }
         }
     }
@@ -139,6 +149,18 @@ impl Config {
     /// Те же поправки старых файлов, что в Python-версии. true — что-то поменялось и нужно сохранить.
     fn migrate(&mut self, defs: &Value) -> bool {
         let mut changed = false;
+        // При переносе всей папки вручную в config может оставаться абсолютный
+        // путь к штатной базе прежнего экземпляра. Не сдвигаем его точки при
+        // обновлении карты. Произвольные файлы, выбранные пользователем, оставляем.
+        if let Some(dir) = self.path.parent()
+            && let Some(old) = self.data["data_file"].as_str().map(std::path::Path::new)
+            && old.is_absolute() && old.ends_with("data/markers_merged.csv")
+            && dir.ends_with("data") && old.parent() != Some(dir)
+            && dir.join("markers_merged.csv").is_file()
+        {
+            self.data["data_file"] = json!(dir.join("markers_merged.csv"));
+            changed = true;
+        }
         // новые маршруты из обновлений программы добавляем к пользовательским
         if let (Some(dp), Some(up)) = (defs["presets"].as_object(), self.data["presets"].as_object_mut()) {
             for (name, ids) in dp {
@@ -158,8 +180,8 @@ impl Config {
             *cd = json!(1.2);
             changed = true;
         }
-        if !self.data.get("mm_default_on").and_then(Value::as_bool).unwrap_or(false) {
-            self.data["minimap_overlay"]["enabled"] = json!(true);
+        // Для отсутствующего ключа уже взято значение из defaults. Сохраняем явный выбор.
+        if self.data["mm_default_on"] != true {
             self.data["mm_default_on"] = json!(true);
             changed = true;
         }
@@ -168,6 +190,12 @@ impl Config {
 
     /// Атомарная запись через .tmp, отступ 2 пробела, как у Python json.dumps(indent=2).
     pub fn save(&self) -> std::io::Result<()> {
+        if let Some(kind) = self.read_error {
+            return Err(std::io::Error::new(kind, crate::t!(
+                "Не удалось прочитать настройки. Проверьте доступ и перезапустите программу.",
+                "Could not read settings. Check file access and restart the app."
+            )));
+        }
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir)?;
         }

@@ -1,5 +1,7 @@
-//! Вкладка «Маркеры» (вид точек и цвета групп), меню «⋯» (перенос отметок, копии журнала, база точек)
+//! Вкладка «Маркеры» (каталог, вид точек и цвета групп), настройки профиля (перенос отметок, копии журнала, база точек)
 //! и окна: подтверждение переноса, вставка номеров, восстановление из копии, прогресс исследования.
+
+mod catalog;
 
 use std::path::PathBuf;
 
@@ -48,8 +50,6 @@ pub(super) enum Dialog {
     UpdateAsk,
     Updating(std::sync::mpsc::Receiver<Result<importer::Report, String>>, std::time::Instant),
     UpdateDone { ok: bool, lines: Vec<String>, details: Vec<String> },
-    /// вид и место стрелки поверх игры
-    Arrow,
     /// «О программе»: версия, лицензия, что программа делает и чего не делает
     About,
 }
@@ -60,7 +60,7 @@ impl App {
         let _ = self.cfg.save();
     }
 
-    pub(super) fn markers_tab(&mut self, ui: &mut egui::Ui) {
+    fn marker_style_page(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             // широкое окно: образец справа от настроек, узкое — под ними
             let wide = ui.available_width() >= 1180.0;
@@ -77,7 +77,7 @@ impl App {
                     });
                 });
             } else {
-                ui.set_max_width(760.0);
+                ui.set_max_width(ui.available_width().min(760.0));
                 self.style_settings(ui);
                 ui.add_space(space::LG);
                 self.style_preview(ui);
@@ -97,7 +97,7 @@ impl App {
             ui.add_space(space::MD);
             theme::caption_icon(ui, icon::MAP_PIN, t!("Вид точек", "Marker look"));
             ui.scope(|ui| {
-                ui.set_max_width(420.0);
+                ui.set_max_width(ui.available_width().min(420.0));
                 if let Some(i) = theme::segmented(ui, &[(t!("Круги", "Circles"), None), (t!("Значки по виду задания", "Icons by task type"), None)], usize::from(self.style.icons), true) {
                     self.style.icons = i == 1;
                     self.save_style();
@@ -137,10 +137,11 @@ impl App {
                         } else {
                             ui.painter().circle(rect.center(), 9.0, col, egui::Stroke::new(1.4, Color32::from_black_alpha(170)));
                         }
+                        let compact = ui.available_width() < 390.0;
                         ui.label(RichText::new(glossary::group_name(g)).font(theme::semibold(font::BODY)));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let custom = self.style.is_custom(g);
-                            if ui.add_enabled(custom, egui::Button::new(theme::muted(t!("Сбросить", "Reset"))).fill(Color32::TRANSPARENT)).clicked() {
+                            if ui.add_enabled(custom, egui::Button::new(theme::muted(if compact { icon::ARROW_COUNTER_CLOCKWISE } else { t!("Сбросить", "Reset") })).fill(Color32::TRANSPARENT)).on_hover_text(t!("Сбросить цвет", "Reset color")).clicked() {
                                 self.style.set_color(g, markerstyle::default_color(g));
                                 self.save_style();
                             }
@@ -152,7 +153,7 @@ impl App {
                             if r.changed() || (c != col && !r.is_pointer_button_down_on()) {
                                 self.save_style();
                             }
-                            ui.label(theme::muted(markerstyle::hex(col)).size(font::SMALL));
+                            if !compact { ui.label(theme::muted(markerstyle::hex(col)).size(font::SMALL)); }
                         });
                     });
                 });
@@ -166,6 +167,7 @@ impl App {
         theme::caption_icon(ui, icon::EYE, t!("Как это выглядит", "Preview"));
         theme::card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
+            egui::ScrollArea::horizontal().id_salt("preview").show(ui, |ui| {
             egui::Grid::new("style_preview").spacing(vec2(space::MD, space::XS)).min_col_width(58.0).show(ui, |ui| {
                 ui.label("");
                 for st in ["remaining", "postponed", "review", "collected"] {
@@ -181,91 +183,58 @@ impl App {
                     ui.end_row();
                 }
             });
+            });
         });
     }
 
-    // ------------------------------------------------------------ меню «⋯»
-    pub(super) fn more_menu(&mut self, ui: &mut egui::Ui) {
-        ui.set_min_width(300.0);
-        if ui.button(t!("Прогресс исследования города…", "City exploration progress…")).clicked() {
-            self.dialog = Some(Dialog::Progress);
-        }
-        if ui.button(t!("Стрелка поверх игры: вид и место…", "Arrow over the game: look and position…")).clicked() {
-            self.dialog = Some(Dialog::Arrow);
-        }
-        if ui.button(t!("Калибровка областей экрана…", "Calibrate screen areas…")).clicked() {
-            self.open_calibration();
-        }
-        ui.separator();
-        if ui.button(t!("Перенести отметки из файла…", "Import progress from a file…")).clicked() {
+    // ------------------------------------------------------------ настройки профиля
+    pub(super) fn profile_actions(&mut self,ui:&mut egui::Ui) {
+        if theme::button_icon(ui, Kind::Secondary, icon::FILE_ARROW_UP, t!("Перенести отметки из файла…", "Import progress from a file…"), Some(ui.available_width())).clicked() {
             if let Some(p) = rfd::FileDialog::new().set_title(t!("Файл с отметками", "Progress file"))
                 .add_filter(t!("Файлы отметок", "Progress files"), &["json", "csv", "txt", "bak"]).add_filter(t!("Все файлы", "All files"), &["*"]).pick_file() {
                 self.import_file(&p);
             }
         }
-        if ui.button(t!("Вставить номера взятых точек…", "Paste numbers of collected markers…")).clicked() {
+        if theme::button_icon(ui, Kind::Secondary, icon::CLIPBOARD_TEXT, t!("Вставить номера взятых точек…", "Paste collected marker IDs…"), Some(ui.available_width())).clicked() {
             self.dialog = Some(Dialog::Paste(String::new()));
         }
-        ui.separator();
-        if ui.button(t!("Копия журнала", "Back up progress")).clicked() {
+        theme::divider(ui);
+        if theme::button_icon(ui, Kind::Secondary, icon::FLOPPY_DISK, t!("Создать копию журнала", "Back up progress"), Some(ui.available_width())).clicked() {
             match self.profile.backup() {
                 Ok(p) => self.say(tf!("Копия журнала: {}", "Backup: {}", p.file_name().unwrap_or_default().to_string_lossy())),
                 Err(e) => self.say(tf!("Копия не сделана: {e}", "Backup failed: {e}")),
             }
         }
-        if ui.button(t!("Восстановить из копии…", "Restore from backup…")).clicked() {
+        if theme::button_icon(ui, Kind::Secondary, icon::CLOCK_COUNTER_CLOCKWISE, t!("Восстановить из копии…", "Restore from backup…"), Some(ui.available_width())).clicked() {
             self.dialog = Some(Dialog::Restore(self.profile.backups()));
         }
-        ui.separator();
-        if ui.button(t!("Открыть другую базу точек…", "Open another markers file…")).clicked() {
+    }
+
+    pub(super) fn data_actions(&mut self, ui: &mut egui::Ui) {
+        if theme::button_icon(ui, Kind::Secondary, icon::FILE_CSV, t!("Открыть другую базу точек…", "Open another markers file…"), Some(ui.available_width())).clicked() {
             if let Some(p) = rfd::FileDialog::new().set_title(t!("База точек", "Markers database")).add_filter("CSV", &["csv"]).pick_file() {
                 self.open_data(&p);
             }
         }
-        if ui.button(t!("Открыть папку данных", "Open data folder"))
+        if theme::button_icon(ui, Kind::Secondary, icon::FOLDER_OPEN, t!("Открыть папку данных", "Open data folder"), Some(ui.available_width()))
             .on_hover_text(paths::app_dir().display().to_string())
             .clicked()
         {
             open_folder(&paths::app_dir());
         }
-        if ui.button(t!("Обновить точки из кэша браузеров…", "Update points from browser cache…")).clicked() {
+        theme::divider(ui);
+        if theme::button_icon(ui, Kind::Secondary, icon::ARROWS_CLOCKWISE, t!("Обновить точки из кэша браузеров…", "Update points from browser cache…"), Some(ui.available_width())).clicked() {
             self.dialog = Some(Dialog::UpdateAsk);
         }
-        if ui.button(t!("Обновить карту с трекера…", "Update the map from the tracker…"))
+        if theme::button_icon(ui, Kind::Secondary, icon::MAP_TRIFOLD, t!("Обновить карту с трекера…", "Update the map from the tracker…"), Some(ui.available_width()))
             .on_hover_text(t!("Если карта города выросла: новая карта берётся из кэша браузера", "If the city map grew: the new map is taken from the browser cache"))
             .clicked()
         {
             self.open_map_wizard();
         }
-        if ui.button(t!("Мастер первого запуска…", "First-run wizard…")).clicked() {
-            self.wizard = Some(0);
-        }
-        ui.separator();
-        self.updates_menu(ui);
-        ui.separator();
-        let mut smooth = self.animations_on();
-        if theme::switch(ui, &mut smooth, t!("Плавные анимации", "Smooth animations"))
-            .on_hover_text(t!("Только в этом окне. Пока вы не меняли — как в настройках Windows", "In this window only. Follows the Windows setting until you change it")).changed() {
-            self.cfg.data["interface"]["animations"] = json!(smooth);
-            let _ = self.cfg.save();
-            crate::ui::anim::set_enabled(ui.ctx(), smooth);
-        }
-        ui.separator();
-        if ui.button(t!("О программе", "About")).clicked() {
-            self.dialog = Some(Dialog::About);
-        }
-        ui.menu_button("Language / Язык", |ui| {
-            for (code, label) in i18n::LANGS {
-                if ui.selectable_label(i18n::lang() == code, label).clicked() {
-                    self.set_language(code);
-                    ui.close();
-                }
-            }
-        });
     }
 
-    /// Сменить язык интерфейса: сохраняется в config.json и действует сразу.
-    fn set_language(&mut self, code: &str) {
+    pub(super) fn set_language(&mut self, code: &str) {
         self.cfg.data["language"] = json!(code);
         let _ = self.cfg.save();
         i18n::set(code);
@@ -339,6 +308,7 @@ impl App {
     pub(super) fn open_data(&mut self, p: &std::path::Path) {
         match markers::load_markers(p) {
             Ok((m, warn)) => {
+                self.preview_marker = None;
                 self.markers = m;
                 self.data_path = Some(p.to_path_buf());
                 self.data_file = p.file_name().unwrap_or_default().to_string_lossy().to_string();
@@ -380,10 +350,13 @@ impl App {
         let mut next: Option<Dialog> = None;
         let modal = egui::Modal::new(egui::Id::unique("dialog")).frame(theme::dialog_frame());
         let resp = modal.show(ctx, |ui| {
-            match &mut dlg {
+            ui.set_max_width(ctx.content_rect().width() - 66.0);
+            let scroll = !matches!(dlg, Dialog::Targets(_) | Dialog::Progress);
+            let step = std::mem::discriminant(&dlg);
+            let mut content = |ui: &mut egui::Ui| match &mut dlg {
                 Dialog::Targets(types) => self.target_settings(ui, types, &mut keep),
                 Dialog::Info(title, text) => {
-                    ui.set_max_width(460.0);
+                    ui.set_max_width(ui.available_width().min(460.0));
                     theme::dialog_title(ui, icon::INFO, title, color::PLAYER);
                     ui.add(egui::Label::new(text.as_str()).wrap());
                     ui.add_space(space::SM);
@@ -392,25 +365,23 @@ impl App {
                     }
                 }
                 Dialog::UpdateAsk => {
-                    ui.set_max_width(520.0);
+                    ui.set_max_width(ui.available_width().min(520.0));
                     theme::dialog_title(ui, icon::CLOUD_ARROW_DOWN, t!("Обновить точки из кэша браузеров?", "Update points from browser cache?"), color::ACTION_TEXT);
                     ui.add(egui::Label::new(t!(
-                        "Программа ничего не скачивает. Она читает только сохранённые в ваших браузерах (Chrome, Edge, \
-                         Яндекс, Opera, Brave, Vivaldi, Firefox) страницы silverpalacetracker, вики (silverpalacegame.wiki) \
-                         и silverpalace.life. У остальных записей кэша смотрится только адрес, чтобы их пропустить; их содержимое не читается.",
-                        "Nothing is downloaded. The app reads only the pages of silverpalacetracker, the wiki \
-                         (silverpalacegame.wiki) and silverpalace.life that your browsers (Chrome, Edge, \
-                         Yandex, Opera, Brave, Vivaldi, Firefox) have already cached. For other cache entries only the address is checked so they can be skipped; their contents are not read.")).wrap());
+                        "SvinoPonos ничего не скачивает. В кэше браузера программа читает данные трёх сайтов ниже. \
+                         У остальных записей проверяет только адрес.",
+                        "SvinoPonos downloads nothing. It reads cached data from the three sites below and checks only the URLs of other entries.")).wrap());
                     ui.add_space(space::XS);
                     // напоминание: каждый сайт даёт своё, одного трекера мало
-                    ui.label(egui::RichText::new(t!("Перед обновлением откройте все три сайта — нажмите на ссылку, страница откроется в браузере:", "Before updating, open all three sites: click a link to open the page in your browser:")).strong());
+                    ui.label(egui::RichText::new(t!(
+                        "Откройте все три ссылки в Chrome, Edge, Яндекс Браузере, Opera, Brave, Vivaldi или Firefox.",
+                        "Open all three links in Chrome, Edge, Yandex Browser, Opera, Brave, Vivaldi or Firefox."
+                    )).strong());
                     site_links(ui);
                     ui.add_space(space::XS);
                     ui.add(egui::Label::new(theme::muted(t!(
-                        "Дождитесь, пока карта на каждом сайте загрузится целиком, затем вернитесь сюда. \
-                         Прежняя база сохранится в резервную копию.",
-                        "Wait until the map on each site has fully loaded, then come back here. \
-                         The previous database is kept as a backup."))).wrap());
+                        "Дождитесь загрузки всех карт. Перед обновлением программа сохранит копию базы.",
+                        "Wait for all maps to load. The app will back up the database before updating."))).wrap());
                     ui.add_space(space::SM);
                     ui.horizontal(|ui| {
                         if theme::button(ui, Kind::Primary, t!("Обновить", "Update"), None).clicked() {
@@ -424,7 +395,7 @@ impl App {
                     });
                 }
                 Dialog::Updating(rx, started) => {
-                    ui.set_width(420.0);
+                    ui.set_width(ui.available_width().min(420.0));
                     theme::dialog_title(ui, icon::ARROWS_CLOCKWISE, t!("Обновление точек", "Updating points"), color::ACTION_TEXT);
                     ui.horizontal(|ui| {
                         ui.spinner();
@@ -445,7 +416,7 @@ impl App {
                     }
                 }
                 Dialog::UpdateDone { ok, lines, details } => {
-                    ui.set_max_width(620.0);
+                    ui.set_max_width(ui.available_width().min(620.0));
                     let title = if *ok { t!("Обновление готово", "Update finished") } else { t!("Обновление не удалось", "Update failed") };
                     theme::dialog_title(ui, if *ok { icon::CHECK_CIRCLE } else { icon::WARNING }, title, if *ok { color::OK } else { color::BAD });
                     for l in lines {
@@ -466,7 +437,7 @@ impl App {
                     }
                 }
                 Dialog::Import { res, total } => {
-                    ui.set_max_width(480.0);
+                    ui.set_max_width(ui.available_width().min(480.0));
                     theme::dialog_title(ui, icon::UPLOAD_SIMPLE, t!("Перенос отметок", "Import progress"), color::ACTION_TEXT);
                     let prof = if self.profile.uid == LOCAL_UID { t!("без UID", "no UID").to_string() } else { format!("UID {}", self.profile.uid) };
                     ui.add(egui::Label::new(tf!(
@@ -494,15 +465,19 @@ impl App {
                     });
                 }
                 Dialog::Paste(text) => {
-                    ui.set_width(480.0);
+                    ui.set_width(ui.available_width().min(480.0));
                     theme::dialog_title(ui, icon::CLIPBOARD_TEXT, t!("Номера взятых точек", "Collected marker numbers"), color::ACTION_TEXT);
                     ui.label(theme::muted(t!("Номера через пробел, запятую или с новой строки (можно #2401, id silverpalace.gg или вики)",
                                              "Numbers separated by spaces, commas or new lines (#2401, silverpalace.gg or wiki ids are fine)")));
-                    let mut t = text.clone();
-                    ui.add(egui::TextEdit::multiline(&mut t).desired_rows(8).desired_width(f32::INFINITY));
+                    egui::ScrollArea::vertical().id_salt("paste-numbers").max_height(180.0).show(ui, |ui| {
+                        ui.add(egui::TextEdit::multiline(text).desired_rows(8).desired_width(f32::INFINITY));
+                    });
                     ui.horizontal(|ui| {
-                        if theme::button(ui, Kind::Primary, t!("Дальше", "Next"), None).clicked() && !t.trim().is_empty() {
-                            let (entries, src) = marks_import::parse_text(&t, "");
+                        let proceed = ui.add_enabled_ui(!text.trim().is_empty(), |ui| {
+                            theme::button(ui, Kind::Primary, t!("Дальше", "Next"), None).clicked()
+                        });
+                        if proceed.inner {
+                            let (entries, src) = marks_import::parse_text(text, "");
                             keep = false;
                             self.start_import(entries, i18n::tr(&src));
                             next = self.dialog.take();
@@ -511,12 +486,9 @@ impl App {
                             keep = false;
                         }
                     });
-                    if keep {
-                        next = Some(Dialog::Paste(t));
-                    }
                 }
                 Dialog::Restore(list) => {
-                    ui.set_max_width(480.0);
+                    ui.set_max_width(ui.available_width().min(480.0));
                     theme::dialog_title(ui, icon::CLOCK_COUNTER_CLOCKWISE, t!("Восстановить из копии", "Restore from backup"), color::ACTION_TEXT);
                     if list.is_empty() {
                         ui.label(theme::muted(t!("Копий журнала пока нет.", "This profile has no backups yet.")));
@@ -525,7 +497,6 @@ impl App {
                         for p in list.iter().rev() {
                             let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
                             if ui.button(&name).on_hover_text(t!("Текущий журнал сначала будет скопирован", "The current progress is backed up first")).clicked() {
-                                let _ = self.profile.backup();
                                 match self.profile.restore(p) {
                                     Ok(()) => self.say(tf!("Журнал восстановлен из {name}", "Progress restored from {name}")),
                                     Err(e) => self.say(tf!("Не восстановлен: {e}", "Not restored: {e}")),
@@ -542,12 +513,14 @@ impl App {
                 Dialog::Progress => {
                     self.progress_view(ui, &mut keep);
                 }
-                Dialog::Arrow => {
-                    self.arrow_settings(ui, &mut keep);
-                }
                 Dialog::About => {
                     about_view(ui, &mut keep);
                 }
+            };
+            if scroll {
+                theme::dialog_scroll(ui, step, content);
+            } else {
+                content(ui);
             }
         });
         // пока идёт обновление, окно не закрывается (иначе база перезапишется без перезагрузки)
@@ -562,18 +535,21 @@ impl App {
     }
 
     fn progress_view(&mut self, ui: &mut egui::Ui, keep: &mut bool) {
-        let w = (ui.ctx().content_rect().width() - 120.0).clamp(600.0, 1180.0);
+        let w = (ui.ctx().content_rect().width() - 66.0).min(1180.0);
         ui.set_width(w);
+        ui.set_max_height(ui.ctx().content_rect().height() - 72.0);
         theme::dialog_title(ui, icon::CHART_BAR, t!("Прогресс исследования города", "City exploration progress"), color::ACTION_TEXT);
-        ui.add(egui::Label::new(theme::muted(t!(
-            "Что засчитывает игра в «Исследование города». «взято / всего в районе» — по вашему журналу. Оранжевым — в базе \
-             точек меньше, чем заданий в игре: часть точек ещё не известна сообществу.",
-            "What the game counts for “City exploration”. “collected / total in district” comes from your progress. Orange means \
-             the markers database has fewer markers than the game has tasks: some are not known to the community yet.",
-        ))).wrap());
+        let compact = w < 920.0;
+        let help = if compact {
+            t!("Раскройте район, чтобы увидеть взятые и доступные цели. Оранжевым выделены категории с неполной базой точек.",
+               "Expand a district to see collected and total targets. Orange means some locations are missing from the database.")
+        } else {
+            t!("Взято по вашему журналу / всего заданий в игре. Оранжевым выделены категории с неполной базой точек.",
+               "Collected in your log / total tasks in the game. Orange means some locations are missing from the database.")
+        };
+        ui.add(egui::Label::new(theme::muted(help)).wrap());
         ui.add_space(space::SM);
         let data = exploration::progress(&self.markers, |id| self.profile.status(id).to_string(), glossary::district_en);
-        let facets: Vec<String> = data.values().next().map(|r| r.iter().map(|(f, _)| f.clone()).collect()).unwrap_or_default();
         let cell = |ui: &mut egui::Ui, v: [i64; 3], pct: bool| {
             let [done, total, have] = v;
             if total == 0 {
@@ -582,7 +558,7 @@ impl App {
             }
             let mut t = format!("{done} / {total}");
             if pct {
-                t.push_str(&format!("  {:.0}%", 100.0 * done as f64 / total as f64));
+                t.push_str(&format!("  {}", theme::progress_percent(done as f32 / total as f32)));
             }
             let c = if done >= total { color::OK } else if have < total { color::WARN } else { color::TEXT };
             let r = ui.label(RichText::new(t).color(c).size(font::SMALL));
@@ -590,65 +566,98 @@ impl App {
                 r.on_hover_text(tf!("В базе точек только {have} из {total}", "The database has only {have} of {total}"));
             }
         };
-        // полоски — только если под них есть место: в узком окне таблица и так во всю ширину
+        // На узком экране показываем раскрывающиеся районы вместо горизонтальной прокрутки.
         let bars = w >= 1120.0;
-        let mut city: Vec<[i64; 3]> = vec![[0; 3]; facets.len()];
-        theme::card_frame().show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        if ui.ctx().content_rect().height() < 860.0 {
-            // низкое окно: строки плотнее, чтобы заголовок и кнопки не уходили за край
-            ui.spacing_mut().interact_size.y = 20.0;
+        let mut city: Vec<(String, [i64; 3])> = data.values().next()
+            .map(|row| row.iter().map(|(facet, _)| (facet.clone(), [0i64; 3])).collect())
+            .unwrap_or_default();
+        for row in data.values() {
+            for ((_, sum), (_, value)) in city.iter_mut().zip(row) {
+                for k in 0..3 {
+                    sum[k] += value[k];
+                }
+            }
         }
-        egui::Grid::new("progress").striped(true).spacing(vec2(10.0, 8.0)).min_col_width(52.0).show(ui, |ui| {
-            ui.label("");
-            for f in &facets {
-                // длинные названия — в две строки, как в Python-окне
-                let name = exploration::facet_name(f).replacen(' ', "\n", 1);
-                ui.label(RichText::new(name).font(theme::semibold(font::SMALL)).color(color::TEXT_MUTED));
+        let sum = |values: &[(String, [i64; 3])]| values.iter().fold((0, 0), |a, (_, v)| (a.0 + v[0], a.1 + v[1]));
+        let (done, total) = sum(&city);
+        theme::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if ui.ctx().content_rect().height() < 860.0 {
+                // низкое окно: строки плотнее, чтобы заголовок и кнопки не уходили за край
+                ui.spacing_mut().interact_size.y = 20.0;
             }
-            ui.label(RichText::new(t!("Итого", "Total")).font(theme::semibold(font::SMALL)).color(color::TEXT_MUTED));
-            ui.end_row();
-            for d in exploration::districts_en() {
-                let row = &data[&d];
-                ui.label(glossary::district_name(&d));
-                let mut sum = [0i64; 3];
-                for (i, (_, v)) in row.iter().enumerate() {
-                    cell(ui, *v, false);
-                    for k in 0..3 {
-                        city[i][k] += v[k];
-                        sum[k] += v[k];
+            if compact {
+                let height = (ui.ctx().content_rect().height() - 342.).max(120.);
+                egui::ScrollArea::vertical().id_salt("district-list").max_height(height).auto_shrink([false, false]).show(ui, |ui| {
+                    let mut district = |title: String, values: &[(String, [i64; 3])]| {
+                        let (n, limit) = sum(values);
+                        let pct = theme::progress_percent(n as f32 / limit.max(1) as f32);
+                        egui::CollapsingHeader::new(format!("{title}   ·   {n}/{limit}   {pct}"))
+                            .id_salt(title)
+                            .wrap_mode(egui::TextWrapMode::Wrap)
+                            .show(ui, |ui| {
+                                for (facet, v) in values {
+                                    if v[1] == 0 { continue; }
+                                    ui.horizontal(|ui| {
+                                        ui.label(theme::muted(exploration::facet_name(facet)).size(font::SMALL));
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| cell(ui, *v, false));
+                                    });
+                                }
+                            });
+                    };
+                    district(t!("Весь город", "Whole city").into(), &city);
+                    for d in exploration::districts_en() {
+                        district(glossary::district_name(&d), &data[&d]);
                     }
-                }
-                cell(ui, [sum[0], sum[1], sum[1]], true);
-                if bars {
-                    total_bar(ui, sum[0], sum[1]);
-                }
-                ui.end_row();
+                });
+                return;
             }
-            ui.label(RichText::new(t!("Весь город", "Whole city")).font(theme::semibold(font::BODY)));
-            let mut all = [0i64; 3];
-            for v in &city {
-                cell(ui, *v, false);
-                all[0] += v[0];
-                all[1] += v[1];
-            }
-            cell(ui, [all[0], all[1], all[1]], true);
-            if bars {
-                total_bar(ui, all[0], all[1]);
-            }
-            ui.end_row();
+            egui::ScrollArea::both().id_salt("district-progress")
+                .max_height((ui.ctx().content_rect().height() - 282.).max(120.)).show(ui, |ui| {
+                egui::Grid::new("progress").striped(true).spacing(vec2(10.0, 8.0)).min_col_width(52.0).show(ui, |ui| {
+                    ui.label("");
+                    for (f, _) in &city {
+                        // длинные названия — в две строки, как в Python-окне
+                        let name = exploration::facet_name(f).replacen(' ', "\n", 1);
+                        ui.label(RichText::new(name).font(theme::semibold(font::SMALL)).color(color::TEXT_MUTED));
+                    }
+                    ui.label(RichText::new(t!("Итого", "Total")).font(theme::semibold(font::SMALL)).color(color::TEXT_MUTED));
+                    ui.end_row();
+                    for d in exploration::districts_en() {
+                        let row = &data[&d];
+                        ui.label(glossary::district_name(&d));
+                        for (_, v) in row {
+                            cell(ui, *v, false);
+                        }
+                        let (done, total) = sum(row);
+                        cell(ui, [done, total, total], true);
+                        if bars {
+                            total_bar(ui, done, total);
+                        }
+                        ui.end_row();
+                    }
+                    ui.label(RichText::new(t!("Весь город", "Whole city")).font(theme::semibold(font::BODY)));
+                    for (_, v) in &city {
+                        cell(ui, *v, false);
+                    }
+                    cell(ui, [done, total, total], true);
+                    if bars {
+                        total_bar(ui, done, total);
+                    }
+                    ui.end_row();
+                });
+            });
         });
-        });
-        let (done, total): (i64, i64) = city.iter().fold((0, 0), |a, v| (a.0 + v[0], a.1 + v[1]));
         ui.add_space(space::SM);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let pct = if total > 0 { 100.0 * done as f64 / total as f64 } else { 0.0 };
             ui.label(RichText::new(tf!("Весь город: {done} из {total} ({pct:.1}%)", "Whole city: {done} of {total} ({pct:.1}%)")).font(theme::semibold(16.0)).color(color::ACTION));
+            if w < 640.0 { ui.end_row(); }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if theme::button(ui, Kind::Secondary, t!("Закрыть", "Close"), None).clicked() {
                     *keep = false;
                 }
-                if theme::button(ui, Kind::Primary, t!("Вести по «Эффективному способу»", "Follow the “Most efficient” route"), None).clicked() {
+                if theme::button(ui, Kind::Primary, t!("Эффективный способ", "Most efficient route"), Some(ui.available_width().min(220.0))).clicked() {
                     self.set_nav("preset", json!(crate::config::EFFICIENT));
                     self.tab = super::Tab::Map;
                     *keep = false;
@@ -679,7 +688,7 @@ const SOURCE_URL: &str = "https://github.com/gtkdmg/svinoponos";
 
 /// «О программе»: бесплатная, открытый код, что читает и чего не делает, откуда точки, где данные.
 fn about_view(ui: &mut egui::Ui, keep: &mut bool) {
-    ui.set_max_width(560.0);
+    ui.set_max_width(ui.available_width().min(560.0));
     theme::dialog_title(ui, icon::INFO, &format!("SvinoPonos {}", env!("CARGO_PKG_VERSION")), color::ACTION_TEXT);
     ui.add(egui::Label::new(t!(
         "Бесплатный навигатор по точкам Silver Palace с открытым исходным кодом. Программа распространяется по лицензии MIT: \

@@ -45,9 +45,9 @@ pub const TRACKER_ID_BASE: i64 = 6_000_000_000_000;
 /// `tracker_id` — номер точки трекера. Раньше номером служил сам id записи, но номера трекера
 /// дошли до id, которые импорт выдавал записям с сайтов, поэтому номер хранится отдельно
 /// (у старых баз без колонки он восстанавливается из id, см. `parse_rows`).
-pub const FIELDS: [&str; 17] = [
+pub const FIELDS: [&str; 18] = [
     "id", "x", "y", "z", "zone", "type_id", "type_ru", "status", "hint", "note", "type_en", "layer", "sources",
-    "gg_id", "wiki_id", "street", "tracker_id",
+    "gg_id", "wiki_id", "street", "tracker_id", "sewer_floor",
 ];
 
 /// Статус записи, которой на трекере больше нет (или там теперь другой тип) — см. `Options::mark_removed_on_tracker`.
@@ -183,6 +183,7 @@ pub struct Point {
     pub x: f64,
     pub y: f64,
     pub layer: &'static str,
+    pub sewer_floor: String,
     pub district: String,
     pub hint: String,
     pub street: String,
@@ -195,7 +196,7 @@ fn point(source: &'static str, sid: String, key: &str, x: f64, y: f64, layer: &'
          street: &str, link_id: Option<i64>, status: Option<String>) -> Option<Point> {
     let &(key, type_id, ru, en) = t(key)?;
     Some(Point {
-        source, sid, key, type_id, type_ru: ru.into(), type_en: en.into(), x, y, layer,
+        source, sid, key, type_id, type_ru: ru.into(), type_en: en.into(), x, y, layer, sewer_floor: String::new(),
         district: district.into(), hint: hint.into(), street: street.into(), link_id, status,
     })
 }
@@ -621,6 +622,11 @@ pub fn tracker_points(raw: &Value, items: bool, unknown: &mut Counter) -> Vec<Po
         // level — slug этажа канализации (map.underground), у поверхности null
         let layer = if json_truthy(m.get("level")).is_some() { "sewer" } else { "surface" };
         if let Some(mut p) = point("tracker", json_py_str(id), key, x, y, layer, "", &hint, "", Some(link), status) {
+            if let Some(slug) = m.get("level").and_then(Value::as_str)
+                && crate::sewer::FLOORS.iter().any(|f| f.slug == slug)
+            {
+                p.sewer_floor = slug.to_owned();
+            }
             if let Some(n) = cats.get(&cat).map(|c| &c.name).filter(|n| !n.is_empty()) {
                 p.type_en = n.clone();
             }
@@ -715,7 +721,7 @@ pub fn life_exploration(html: &str) -> serde_json::Map<String, Value> {
 
 /// Строка markers_*.csv в порядке FIELDS.
 #[derive(Debug, Clone, PartialEq, Default)]
-pub struct Row(pub [String; 17]);
+pub struct Row(pub [String; FIELDS.len()]);
 
 fn fi(name: &str) -> usize {
     FIELDS.iter().position(|f| *f == name).expect("поле")
@@ -783,9 +789,15 @@ pub fn write_rows(path: &Path, rows: &[Row]) -> Result<(), String> {
     let mut buf: Vec<u8> = "\u{feff}".as_bytes().to_vec();
     {
         let mut w = csv::WriterBuilder::new().terminator(csv::Terminator::CRLF).from_writer(&mut buf);
-        w.write_record(FIELDS).map_err(|e| e.to_string())?;
+        // Не меняем формат файлов прежних версий без сведений об этажах.
+        let columns = if rows.iter().any(|r| !r.get("sewer_floor").is_empty()) {
+            FIELDS.len()
+        } else {
+            fi("sewer_floor")
+        };
+        w.write_record(&FIELDS[..columns]).map_err(|e| e.to_string())?;
         for r in rows {
-            w.write_record(r.0.iter()).map_err(|e| e.to_string())?;
+            w.write_record(&r.0[..columns]).map_err(|e| e.to_string())?;
         }
         w.flush().map_err(|e| e.to_string())?;
     }
@@ -1004,6 +1016,9 @@ pub fn merge(rows: &mut Vec<Row>, pts: &[Point]) -> MergeInfo {
                 }
             }
             "tracker" => {
+                if !p.sewer_floor.is_empty() || b.get("tracker_id") != p.sid {
+                    b.set("sewer_floor", p.sewer_floor.clone());
+                }
                 if b.get("tracker_id") != p.sid {
                     if !b.get("tracker_id").is_empty() {
                         // прежнего номера на трекере нет (или под ним другой объект) — точка сведена по месту
@@ -1165,6 +1180,7 @@ pub fn merge(rows: &mut Vec<Row>, pts: &[Point]) -> MergeInfo {
                 if src == "tracker" {
                     if r.get("tracker_id").is_empty() {
                         r.set("tracker_id", p.sid.clone());
+                        r.set("sewer_floor", p.sewer_floor.clone());
                     }
                     if let Some(n) = p.link_id {
                         by_tracker.entry(n).or_default().push(si);
@@ -1218,6 +1234,7 @@ pub fn merge(rows: &mut Vec<Row>, pts: &[Point]) -> MergeInfo {
                 if src == "wiki" { p.sid.clone() } else { String::new() },
                 p.street.clone(),
                 if src == "tracker" { p.sid.clone() } else { String::new() },
+                p.sewer_floor.clone(),
             ]);
             rows.push(row);
             let ni = rows.len() - 1;
@@ -2043,6 +2060,14 @@ mod tests {
         assert_eq!(rows[0].get("layer"), "sewer");
         assert_eq!(rows[1].get("layer"), "surface");
         assert_eq!(info.stats["tracker: слой исправлен на канализацию"], 1);
+        assert_eq!(rows[0].get("sewer_floor"), "sewer-park");
+        assert_eq!(rows[info.added[0]].get("sewer_floor"), "sewer-four-crowns-1");
+        let dir = tempfile::tempdir().unwrap();
+        let csv = dir.path().join("updated.csv");
+        write_rows(&csv, &rows).unwrap();
+        let (markers, _) = crate::markers::load_markers(&csv).unwrap();
+        let marker = markers.iter().find(|m| m.id == 21).unwrap();
+        assert_eq!(crate::sewer::Offset::default().floor(marker), Some(0));
         let new = &rows[info.added[0]];
         assert_eq!((new.get("id"), new.get("layer"), new.get("z"), new.get("zone")), ("21", "sewer", "-1", "Канализация"));
     }
