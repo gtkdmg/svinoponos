@@ -61,5 +61,5 @@ your character. GitHub update checks require your consent. Map and marker update
 can use the local browser cache.
 
 Авторы / Authors
-SvinoPonos contributors, MemoryHazy313
+gtkdmg и MemoryHazy313
 MIT (LICENSE.txt) · THIRD-PARTY-NOTICES.txt

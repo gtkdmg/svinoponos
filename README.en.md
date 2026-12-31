@@ -177,7 +177,7 @@ to the release. The in-app updater needs both files.
 
 ## Authors and license
 
-SvinoPonos is developed by the SvinoPonos team and [MemoryHazy313](https://github.com/MemoryHazy313).
+SvinoPonos is developed by [gtkdmg](https://github.com/gtkdmg) and [MemoryHazy313](https://github.com/MemoryHazy313).
 Thanks to the Silver Palace community for the maps and marker data.
 
 The source code is available under the [MIT license](LICENSE).

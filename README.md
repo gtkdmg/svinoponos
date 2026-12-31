@@ -177,7 +177,7 @@ cargo test --release --locked --test screen -- --ignored
 
 ## Авторы и лицензия
 
-Авторы проекта — команда SvinoPonos и [MemoryHazy313](https://github.com/MemoryHazy313).
+Авторы проекта — [gtkdmg](https://github.com/gtkdmg) и [MemoryHazy313](https://github.com/MemoryHazy313).
 Спасибо участникам сообщества Silver Palace за карты и сведения о точках.
 
 Исходный код распространяется по [лицензии MIT](LICENSE).
