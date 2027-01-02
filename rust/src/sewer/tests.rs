@@ -545,16 +545,37 @@ fn south_log_rejects_void_jumps_zoom_and_compass_flips() {
     assert!(!t.confirm(&south(4332.1, 2482.7, 174.5, 1.), 0.418, 0.));
 }
 
+// Для пары достаточно вырезки с кольцом компаса в эталонном масштабе.
+// У старых полноразмерных образцов сохраняем положение и масштаб мини-карты.
+fn sample_minimap(game: Frame) -> (Frame, f32) {
+    if (game.w, game.h) == (184, 184) {
+        return (game, 1.);
+    }
+    let s = (game.w as f32 / 1920.).min(game.h as f32 / 1080.);
+    let patch = game.crop(98, 50, 282, 234);
+    assert_eq!((patch.w, patch.h), (184, 184), "Нужна мини-карта 184×184 или кадр игры 1920×1080");
+    (patch, s)
+}
+
+#[test]
+fn cropped_minimap_matches_anonymized_game_frame() {
+    let mini = crate::map_tests::with_compass(&scaled_shot(4, 4312.4, 2383., 174.5, 3.76), 174.5);
+    let game = mini.pad(50, 1080 - 234, 98, 1920 - 282, [0; 3]);
+    let (crop, scale) = sample_minimap(game);
+    let (part, part_scale) = sample_minimap(mini);
+    assert_eq!(scale, 1.);
+    assert_eq!(scale, part_scale);
+    assert!(crop == part, "Вырезка должна совпадать с областью мини-карты без изменения пикселей");
+}
+
 #[test]
 #[ignore = "нужны внешние кадры SVINOPONOS_TEST_MINIMAP и SVINOPONOS_TEST_MAP из южного зала"]
 fn south_map_and_minimap_same_location() {
     // Внешняя пара из южного зала. Файлы пользователя не входят в дистрибутив.
     let mini = std::env::var_os("SVINOPONOS_TEST_MINIMAP").expect("нужен кадр SVINOPONOS_TEST_MINIMAP");
     let big = std::env::var_os("SVINOPONOS_TEST_MAP").expect("нужен кадр SVINOPONOS_TEST_MAP");
-    let small = Frame::load(Path::new(&mini))
-        .unwrap()
-        .crop(98, 50, 282, 234);
-    check_south_maps(small, Frame::load(Path::new(&big)).unwrap());
+    let game = Frame::load(Path::new(&mini)).unwrap();
+    check_south_maps(game, Frame::load(Path::new(&big)).unwrap());
 }
 
 #[test]
@@ -565,9 +586,9 @@ fn south_hall_from_floor_tiles() {
 }
 
 // Одинаковые требования к данным из схемы и к отдельно предоставленной записи.
-fn check_south_maps(small: Frame, screen: Frame) {
+fn check_south_maps(game: Frame, screen: Frame) {
+    let (small, s) = sample_minimap(game);
     let gray = Gray::from_frame(&small);
-    let s = (screen.w as f32 / 1920.).min(screen.h as f32 / 1080.);
     let phase = crate::compass::phase(&gray, 92. * s, 92. * s, s);
     let cardinal =
         crate::compass::bearing(&gray, 92. * s, 92. * s, s, phase).expect("Четыре буквы компаса");
@@ -826,18 +847,18 @@ fn crowns_real_room_matches_both_maps() {
     let small = std::env::var_os("SVINOPONOS_TEST_CROWNS_MINI").expect("нужен кадр SVINOPONOS_TEST_CROWNS_MINI");
     let screen = Frame::load(Path::new(&big)).unwrap();
     let game = Frame::load(Path::new(&small)).unwrap();
-    let s = (game.w as f32 / 1920.).min(game.h as f32 / 1080.);
-    check_crowns_maps(game.crop(98, 50, 282, 234), screen, s);
+    check_crowns_maps(game, screen);
 }
 
 #[test]
 fn crowns_room_from_floor_tiles() {
     let mini = crate::map_tests::with_compass(&scaled_shot(0, 3420.2, 2299.8, 285.5, 3.76), 285.5);
     let big = floor_map(0, (3420.2, 2299.8), (960., 540.), 320., 1080);
-    check_crowns_maps(mini, big, 1.);
+    check_crowns_maps(mini, big);
 }
 
-fn check_crowns_maps(patch: Frame, screen: Frame, s: f32) {
+fn check_crowns_maps(game: Frame, screen: Frame) {
+    let (patch, s) = sample_minimap(game);
     let g = Gray::from_frame(&patch);
     let phase = crate::compass::phase(&g, 92. * s, 92. * s, s);
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/bundled/map");

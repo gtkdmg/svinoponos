@@ -1,6 +1,6 @@
 //! Позиция по мини-карте на настоящих скриншотах (сверено с SIFT-привязкой Python-версии) и автоотметка.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use svinoponos::autocollect::{AutoCollector, Context, Decision};
 use svinoponos::config::{Config, defaults};
@@ -14,26 +14,29 @@ fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
 }
 
-fn frame(p: &std::path::Path) -> Frame {
+// На исходном месте оставлены только мини-карта или область поиска M. Остальные пиксели
+// чёрные. Сохраняем размер окна для штатного масштабирования и проверки через svinoponos-locate.
+fn recording(name: &str) -> PathBuf {
+    root().join("rust/tests/data/navigation").join(format!("{name}.webp"))
+}
+
+fn frame(p: &Path) -> Frame {
     Frame::load(p).unwrap_or_else(|e| panic!("нужен тестовый кадр {}: {e}", p.display()))
 }
 
-fn locate(file: &str, lookup: bool) -> (f64, f64, f64) {
-    let shot = frame(&root().join(file));
-    let cfg = Config::open(std::env::temp_dir().join(format!("svp-loc-{}.json", std::process::id())));
-    let (reg, gx, gy, gr) = cfg.minimap_capture();
-    let s = (shot.w as f64 / 1920.0).min(shot.h as f64 / 1080.0);
-    let (x, y, w, h) = reg.scaled(0, 0, shot.w as i64, shot.h as i64);
-    let crop = shot.crop(x as usize, y as usize, (x + w) as usize, (y + h) as usize);
-    let mut loc = Locator::new(Reference::load(&root().join("rust").join("data").join("bundled").join("map")).unwrap(), Geometry { radius: gr as f32, ..Default::default() });
-    let r = loc.locate(&crop, gx as f32, gy as f32, s as f32, None);
-    let p1 = r.pose.expect("позиция найдена");
-    if lookup {
-        let r2 = loc.locate(&crop, gx as f32, gy as f32, s as f32, None);
-        let p2 = r2.pose.expect("локальный поиск");
-        assert!((p1.x - p2.x).abs() < 3.0 && (p1.y - p2.y).abs() < 3.0);
-    }
-    (p1.x, p1.y, p1.heading.unwrap())
+fn check_minimap(file: &Path, want: (f64, f64, f64)) {
+    let (crop, gx, gy, gr, scale) = crop_of(file);
+    let reference = Reference::load(&root().join("rust/data/bundled/map")).unwrap();
+    let mut loc = Locator::new(reference, Geometry { radius: gr, ..Default::default() });
+    let first = loc.locate(&crop, gx, gy, scale, None);
+    assert!(first.ring_visible && first.global, "первичный поиск {}", file.display());
+    let p1 = first.pose.expect("позиция найдена");
+    near((p1.x, p1.y, p1.heading.unwrap()), want);
+    let again = loc.locate(&crop, gx, gy, scale, None);
+    assert!(again.ring_visible && !again.global, "локальный поиск {}", file.display());
+    let p2 = again.pose.expect("позиция при повторном поиске");
+    near((p2.x, p2.y, p2.heading.unwrap()), want);
+    assert!((p1.x - p2.x).abs() < 3.0 && (p1.y - p2.y).abs() < 3.0);
 }
 
 fn near(got: (f64, f64, f64), want: (f64, f64, f64)) {
@@ -44,45 +47,44 @@ fn near(got: (f64, f64, f64), want: (f64, f64, f64)) {
 
 #[test]
 fn minimap_positions_match_python_sift() {
-    near(locate("docs/test_screenshot.png", true), (1917.0, 3193.0, 249.7));
+    check_minimap(&root().join("docs/test_screenshot.png"), (1917.0, 3193.0, 249.7));
 }
 
 #[test]
-#[ignore = "нужны все пять внешних кадров docs/screens/1.png … 5.png"]
+#[ignore = "нужны локальные фрагменты карты в tests/data/navigation"]
 fn extra_minimap_positions_match_python_sift() {
-    for i in 1..=5 {
-        near(locate(&format!("docs/screens/{i}.png"), i == 1), (2413.0, 1983.0, 64.4));
-    }
+    // Во всех пяти записях 1919×1079 область мини-карты побайтно одинакова.
+    check_minimap(&recording("minimap-still"), (2413.0, 1983.0, 64.4));
 }
 
 #[test]
-#[ignore = "нужны три внешних кадра мини-карты из docs/screens/rec"]
+#[ignore = "нужны локальные фрагменты карты в tests/data/navigation"]
 fn recorded_frames_match_python_sift() {
-    // контрольные кадры (JPEG), на которых старая версия путала место с однотонными участками карты
+    // Фрагменты исходных JPEG, на которых старая версия путала место с однотонными участками карты.
     for (f, want) in [
         ("minimap-street", (5107.3, 1589.7, 356.5)),
         ("minimap-before-highlight", (5003.5, 1548.1, 1.4)),
         ("minimap-square", (2147.8, 1800.5, 212.9)),
     ] {
-        near(locate(&format!("docs/screens/rec/{f}.jpg"), false), want);
+        check_minimap(&recording(f), want);
     }
 }
 
 #[test]
-#[ignore = "нужна пара кадров слежения из docs/screens/rec"]
+#[ignore = "нужны локальные фрагменты карты в tests/data/navigation"]
 fn tracking_finds_hard_frame() {
     // мини-карту почти целиком закрывает подсвеченное здание: по всей карте не найти, но рядом с прошлой
     // позицией (кадр 10 секунд назад, ~100 ед.) — находится, как в игре
-    let dir = root().join("docs/screens/rec");
-    let (a, b) = (dir.join("minimap-before-highlight.jpg"), dir.join("minimap-highlight.jpg"));
-    let cfg = Config::open(std::env::temp_dir().join(format!("svp-trk-{}.json", std::process::id())));
-    let (reg, gx, gy, gr) = cfg.minimap_capture();
-    let mut loc = Locator::new(Reference::load(&root().join("rust").join("data").join("bundled").join("map")).unwrap(), Geometry { radius: gr as f32, ..Default::default() });
-    for (p, global, want) in [(a, true, (5003.5, 1548.1, 1.4)), (b, false, (5015.9, 1454.6, 335.7))] {
-        let shot = frame(&p);
-        let (x, y, w, h) = reg.scaled(0, 0, shot.w as i64, shot.h as i64);
-        let crop = shot.crop(x as usize, y as usize, (x + w) as usize, (y + h) as usize);
-        let r = loc.locate(&crop, gx as f32, gy as f32, 1.0, None);
+    let reference = Reference::load(&root().join("rust/data/bundled/map")).unwrap();
+    let mut loc = Locator::new(reference, Geometry::default());
+    for (name, global, want) in [
+        ("minimap-before-highlight", true, (5003.5, 1548.1, 1.4)),
+        ("minimap-highlight", false, (5015.9, 1454.6, 335.7)),
+    ] {
+        let (crop, gx, gy, gr, scale) = crop_of(&recording(name));
+        loc.geometry.radius = gr;
+        let r = loc.locate(&crop, gx, gy, scale, None);
+        assert!(r.ring_visible, "{name}: кольцо мини-карты");
         assert_eq!(r.global, global, "после первой привязки нужен локальный поиск");
         let pos = r.pose.expect("нужны обе позиции для проверки слежения");
         near((pos.x, pos.y, pos.heading.unwrap()), want);
@@ -146,17 +148,20 @@ fn autocollect_marks_nearest_and_skips_repeat() {
     assert!(matches!(ac2.decide(&cx2, &["x10".to_string()]), Decision::Skip(_)));
 }
 
-fn crop_of(p: &std::path::Path) -> (Frame, f32, f32, f32) {
-    let cfg = Config::open(std::env::temp_dir().join(format!("svp-amb-{}.json", std::process::id())));
+fn crop_of(p: &Path) -> (Frame, f32, f32, f32, f32) {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config::open(dir.path().join("config.json"));
     let (reg, gx, gy, gr) = cfg.minimap_capture();
     let shot = frame(p);
+    let scale = (shot.w as f64 / 1920.0).min(shot.h as f64 / 1080.0);
     let (x, y, w, h) = reg.scaled(0, 0, shot.w as i64, shot.h as i64);
-    (shot.crop(x as usize, y as usize, (x + w) as usize, (y + h) as usize), gx as f32, gy as f32, gr as f32)
+    let crop = shot.crop(x as usize, y as usize, (x + w) as usize, (y + h) as usize);
+    (crop, gx as f32, gy as f32, gr as f32, scale as f32)
 }
 
 #[test]
 fn minimap_recovers_after_missing_frames_at_changed_scale() {
-    let (crop, gx, gy, gr) = crop_of(&root().join("docs/test_screenshot.png"));
+    let (crop, gx, gy, gr, _) = crop_of(&root().join("docs/test_screenshot.png"));
     let reference = Reference::load(&root().join("rust/data/bundled/map")).unwrap();
     let mut loc = Locator::new(reference, Geometry { radius: gr, ..Default::default() });
     for s in [1.0f32, 1.5, 1.0] {
@@ -177,46 +182,39 @@ fn minimap_recovers_after_missing_frames_at_changed_scale() {
 }
 
 #[test]
-#[ignore = "нужны кадры у входа и в здании из docs/screens/rec"]
+#[ignore = "нужны локальные фрагменты карты в tests/data/navigation"]
 fn ambiguous_minimap_gives_no_position() {
-    // в здании мини-карта показывает свою схему — совпадения есть, но такие же
-    // почти везде, позиции быть не должно
-    let dir = root().join("docs/screens/rec");
-    let files = ["building-inside"].map(|f| dir.join(format!("{f}.jpg")));
-    let reference = Reference::load(&root().join("rust").join("data").join("bundled").join("map")).unwrap();
-    let mut loc = Locator::new(reference, Geometry::default());
-    for p in &files {
-        let (crop, gx, gy, gr) = crop_of(p);
-        loc.geometry.radius = gr;
-        loc.reset();
-        let r = loc.locate(&crop, gx, gy, 1.0, None);
-        assert!(r.pose.is_none(), "{}: {:?} {}", p.display(), r.pose, r.status);
-    }
-    // и при слежении: снаружи у входа позиция есть, внутри здания — пропадает, а не прыгает
-    let (crop, gx, gy, _) = crop_of(&dir.join("building-entrance.jpg"));
+    // В здании кольцо видно, но схема одинаково хорошо совпадает со многими местами.
+    let (inside, gx, gy, gr, scale) = crop_of(&recording("building-inside"));
+    let reference = Reference::load(&root().join("rust/data/bundled/map")).unwrap();
+    let mut loc = Locator::new(reference, Geometry { radius: gr, ..Default::default() });
+    let cold = loc.locate(&inside, gx, gy, scale, None);
+    assert!(cold.ring_visible && cold.pose.is_none(), "в здании при запуске: {:?} {}", cold.pose, cold.status);
+
+    // После достоверной позиции у входа внутри здания не должен появиться ложный скачок.
     loc.reset();
-    let p = loc.locate(&crop, gx, gy, 1.0, None).pose.expect("у входа");
-    near((p.x, p.y, p.heading.unwrap()), (4078.7, 982.9, p.heading.unwrap()));
-    let (crop, gx, gy, _) = crop_of(&files[0]);
-    let r = loc.locate(&crop, gx, gy, 1.0, None);
-    assert!(r.pose.is_none(), "в здании: {:?}", r.pose);
+    let (entrance, x, y, _, s) = crop_of(&recording("building-entrance"));
+    let p = loc.locate(&entrance, x, y, s, None).pose.expect("у входа");
+    assert!((p.x - 4078.7).hypot(p.y - 982.9) < 8.0 && p.heading.is_some_and(f64::is_finite), "у входа: {p:?}");
+    let after = loc.locate(&inside, gx, gy, scale, None);
+    assert!(after.ring_visible && after.pose.is_none(), "после входа: {:?} {}", after.pose, after.status);
 }
 
 #[test]
-#[ignore = "нужны пять контрольных кадров большой карты и загрузки из docs/screens/rec"]
+#[ignore = "нужны локальные фрагменты карты в tests/data/navigation"]
 fn fullmap_screen_gives_position() {
-    // экран большой карты (M) с разным приближением и с открытой панелью места; эталон — Python (SIFT)
-    let dir = root().join("docs/screens/rec");
+    // Эталон для большой карты — Python (SIFT). Для проверки вне игры взято окно настроек SvinoPonos.
     let cases = [
         ("map-normal", Some((2798.4, 1939.6))), // обычное приближение
         ("map-distant", Some((2708.4, 820.1))),  // сильно отдалено
         ("map-sidebar", Some((4596.6, 1031.3))), // справа панель описания места
-        ("outside-game", None),                   // рабочий стол
-        ("loading", None),                   // экран загрузки
+        ("settings", None),
+        ("loading", None),
     ];
     let reference = Reference::load(&root().join("rust").join("data").join("bundled").join("map")).unwrap();
     for (f, want) in cases {
-        let shot = frame(&dir.join(format!("{f}.jpg")));
+        let shot = frame(&recording(f));
+        assert!(shot.data.iter().any(|&v| v != 0), "{f}: пустой контрольный кадр");
         let fix = svinoponos::fullmap::locate(&reference, &shot).filter(|r| r.accepted());
         match (want, fix) {
             (Some((x, y)), Some(r)) => assert!((r.x - x).hypot(r.y - y) < 8.0, "{f}: {r:?}"),

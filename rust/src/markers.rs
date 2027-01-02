@@ -139,14 +139,18 @@ fn py_int(value: &str) -> Result<i64, String> {
 /// Возвращает (маркеры, предупреждения). Плохие строки пропускаются, а не роняют загрузку.
 /// Дубли склеиваются (dedupe), таблица убранных id запоминается для aliases() / resolve_id().
 pub fn load_markers(path: &Path) -> Result<(Vec<Marker>, Vec<String>), String> {
-    let (markers, warnings) = load_markers_raw(path)?;
+    let (markers, warnings) = read_csv(path, true)?;
     let (markers, pairs) = dedupe(markers);
     set_aliases(&pairs);
     Ok((markers, warnings))
 }
 
-/// Как load_markers, но без склейки дублей (для проверок и отчётов).
+/// Сырые записи без уточнений и склейки дублей (для проверок и отчётов).
 pub fn load_markers_raw(path: &Path) -> Result<(Vec<Marker>, Vec<String>), String> {
+    read_csv(path, false)
+}
+
+fn read_csv(path: &Path, refine: bool) -> Result<(Vec<Marker>, Vec<String>), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -184,6 +188,12 @@ pub fn load_markers_raw(path: &Path) -> Result<(Vec<Marker>, Vec<String>), Strin
             let y = num(get("y"), "y", &rid)?;
             let zraw = get("z");
             let z = num(if zraw.is_empty() { "0" } else { zraw }, "z", &rid)?;
+            // Применяем те же уточнения, что при обновлении, без записи в пользовательский CSV.
+            let fix = if refine { crate::importer::exploration_fix(id, get) } else { None };
+            let get = |key: &str| match fix {
+                Some((row, fields)) if fields.contains(&key) => row.get(key),
+                _ => get(key),
+            };
             let type_id = py_int(get("type_id"))?;
             let zone = get("zone").trim().to_string();
             let mut layer = get("layer").trim().to_lowercase();

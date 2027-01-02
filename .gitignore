@@ -8,3 +8,4 @@ rust_ui_shot.png
 dist/
 profiles/
 /docs/screens/
+/rust/tests/data/navigation/

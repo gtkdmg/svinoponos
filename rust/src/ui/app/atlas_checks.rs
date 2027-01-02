@@ -80,6 +80,12 @@ fn clean_app(test: &str, demo_pose: Option<(f64, f64, f64)>) -> Option<(App, egu
     assert_eq!(paths::app_dir(), sandbox);
     assert!(!sandbox.join("profiles").exists() && !sandbox.join("config.json").exists());
     std::fs::write(sandbox.join("config.json"), r#"{"language":"ru","navigation":{"route_mode":"nearest"}}"#).unwrap();
+    Some(open_test_app(demo_pose))
+}
+
+fn open_test_app(demo_pose: Option<(f64, f64, f64)>) -> (App, egui::Context) {
+    let sandbox = PathBuf::from(std::env::var_os("SVINOPONOS_UI_CHILD").unwrap());
+    assert_eq!(paths::app_dir(), sandbox);
     let ctx = egui::Context::default();
     let cc = eframe::CreationContext::_new_kittest(ctx.clone());
     let app = App::new(
@@ -93,7 +99,7 @@ fn clean_app(test: &str, demo_pose: Option<(f64, f64, f64)>) -> Option<(App, egu
             calib_image: None,
         },
     );
-    Some((app, ctx))
+    (app, ctx)
 }
 
 #[test]
@@ -437,7 +443,7 @@ fn teleport(app: &mut App, x: f64) {
     position(app, x);
 }
 
-fn check_route(app: &mut App, expected: &[i64]) {
+fn wait_for_route(app: &mut App) {
     let start = Instant::now();
     loop {
         app.poll_plan();
@@ -446,6 +452,10 @@ fn check_route(app: &mut App, expected: &[i64]) {
         assert!(start.elapsed().as_secs() < 5, "Планировщик не ответил");
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
+}
+
+fn check_route(app: &mut App, expected: &[i64]) {
+    wait_for_route(app);
     if app.router.mode == "plan" && !expected.is_empty() {
         assert!(app.router.planned(), "Выбран порядок по расстоянию вместо плана");
     }
@@ -763,4 +773,282 @@ fn panels_leave_room_for_map_controls() {
             }
         }
     }
+}
+
+#[test]
+fn incomplete_exploration_does_not_finish_a_city_without_rumors() {
+    let Some((mut app, _)) = clean_app("incomplete_exploration_does_not_finish_a_city_without_rumors", None) else { return };
+    app.set_nav("preset", json!(EFFICIENT));
+    app.set_nav("follow_layer", json!(false));
+    app.set_nav("layer", json!(""));
+    app.refresh();
+    for m in app.active().iter().filter(|m| m.type_id != 102) {
+        app.profile.states.insert(m.id, "collected".into());
+    }
+    let mut table: serde_json::Value = serde_json::from_str(include_str!("../../../data/exploration_default.json")).unwrap();
+    let data = &mut table["default"];
+    let full = data["streetside-gossip"].clone();
+    data.as_object_mut().unwrap().remove("streetside-gossip");
+    for missing_row in [true, false] {
+        if !missing_row {
+            data["streetside-gossip"] = full.clone();
+            data["streetside-gossip"][2].as_object_mut().unwrap().remove("Riverside");
+        }
+        let file = paths::app_dir().join("exploration.json");
+        let bytes = serde_json::to_vec(&data).unwrap();
+        paths::write_atomic(&file, &bytes).unwrap();
+        app.dirty = true;
+        app.refresh();
+        assert_eq!((app.route_progress.done, app.route_progress.total), (892, 1021));
+        let remaining = app.active();
+        assert_eq!(remaining.len(), 129);
+        assert!(remaining.iter().all(|m| m.type_id == 102));
+        assert_eq!(std::fs::read(file).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn efficient_route_covers_city_and_preserves_partial_progress() {
+    let Some((mut app, ctx)) = clean_app("efficient_route_covers_city_and_preserves_partial_progress", None) else { return };
+    let size = [1180., 820.];
+    app.set_nav("preset", json!(EFFICIENT));
+    app.set_nav("follow_layer", json!(false));
+    app.set_nav("layer", json!(""));
+    app.refresh();
+    let tally = |app: &App| {
+        let rows = exploration::progress(&app.markers, |id| app.st(id), glossary::district_en);
+        assert_eq!(rows.len(), 12);
+        rows.values().flatten().fold((0, 0), |(done, need), (_, v)| (done + v[0], need + v[1]))
+    };
+    assert_eq!(tally(&app), (0, 1021));
+    // Подземные точки перемещения есть на карте, но не заменяют 20 наземных в исследовании.
+    let below = app.markers.iter().filter(|m| m.type_id == 101 && m.layer == "sewer").map(|m| m.id).collect::<Vec<_>>();
+    assert_eq!(below.len(), 15);
+    for id in below {
+        app.profile.states.insert(id, "collected".into());
+    }
+    app.dirty = true;
+    app.refresh();
+    assert_eq!(tally(&app), (0, 1021));
+    assert_eq!(app.active().len(), 1021);
+    app.profile.states.clear();
+    app.dirty = true;
+    app.refresh();
+    let first = app.active();
+    assert_eq!(first.len(), 1021);
+    assert_eq!(first.iter().map(|m| m.id).collect::<HashSet<_>>().len(), 1021);
+    assert_eq!(first.iter().filter(|m| m.type_id == 102).count(), 129);
+    assert!(first.iter().all(|m| m.status != REMOVED_ON_TRACKER));
+    for id in [32, 2300, 2301, 2302, 2610, 3395] {
+        assert!(first.iter().any(|m| m.id == id), "В маршруте нет #{id}");
+    }
+    // При пересчёте могут смениться конкретные цели, но не число недостающих отметок.
+    for m in first.iter().step_by(2) {
+        app.profile.states.insert(m.id, "collected".into());
+    }
+    app.dirty = true;
+    app.refresh();
+    assert_eq!(tally(&app), (511, 1021));
+    assert_eq!(app.active().len(), 510);
+    for m in app.active() {
+        app.profile.states.insert(m.id, "collected".into());
+    }
+    app.dirty = true;
+    app.refresh();
+    assert_eq!(tally(&app), (1021, 1021));
+    assert!(app.active().is_empty() && app.target.is_none());
+    visible_label(&mut app, &ctx, size, "Всё собрано");
+    visible_label(&mut app, &ctx, size, "100%");
+    // Остался один слух, скрытый вручную. Пустая очередь ещё не означает 100%.
+    app.profile.states.remove(&3879);
+    let hidden = crate::config::HiddenTargets { ids: [3879].into(), ..Default::default() };
+    assert!(app.apply_targets(None, &hidden));
+    app.refresh();
+    assert_eq!(tally(&app), (1020, 1021));
+    assert!(app.active().is_empty() && app.target.is_none());
+    visible_label(&mut app, &ctx, size, ">99%");
+    visible_label(&mut app, &ctx, size, "Исследование не завершено");
+    visible_label(&mut app, &ctx, size, "Город · 1020 из 1021");
+    click_label(&mut app, &ctx, size, "Прогресс исследования");
+    assert!(matches!(app.dialog, Some(Dialog::Progress)));
+    visible_label(&mut app, &ctx, size, "Весь город: 1020 из 1021 (99.9%)");
+    app.dialog = None;
+    for size in [size, [400., 540.]] {
+        visible_label(&mut app, &ctx, size, "Исследование не завершено");
+        let shapes = render(&mut app, &ctx, vec![], size);
+        assert!(!shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+            if matches!(t.galley.text(), "Всё собрано" | "100%"))));
+    }
+    assert!(app.apply_targets(None, &Default::default()));
+    app.refresh();
+    assert_eq!(app.active().iter().map(|m| m.id).collect::<Vec<_>>(), [3879]);
+}
+
+#[test]
+fn efficient_district_keeps_the_other_layer_and_reports_missing_data() {
+    let Some((mut app, ctx)) = clean_app("efficient_district_keeps_the_other_layer_and_reports_missing_data", None) else { return };
+    let size = [1180., 820.];
+    app.set_nav("preset", json!(EFFICIENT));
+    app.set_nav("district", json!("Южный церковный квартал"));
+    app.set_nav("follow_layer", json!(false));
+    app.set_nav("layer", json!(""));
+    app.refresh();
+    assert_eq!(app.active().len(), 99);
+    for m in app.active() {
+        assert_eq!(m.district, "Южный церковный квартал");
+        if m.id != 2610 {
+            app.profile.states.insert(m.id, "collected".into());
+        }
+    }
+    app.set_nav("layer", json!("surface"));
+    app.refresh();
+    assert!(app.active().is_empty());
+    visible_label(&mut app, &ctx, size, "Район · 98 из 99");
+    visible_label(&mut app, &ctx, size, "Исследование не завершено");
+    visible_label(&mut app, &ctx, size, "Проверьте слой и фильтры целей");
+    app.set_nav("layer", json!("sewer"));
+    app.set_nav("sewer_level", json!(1));
+    app.refresh();
+    assert_eq!(app.active().iter().map(|m| m.id).collect::<Vec<_>>(), [2610]);
+    assert_eq!(app.target.as_ref().map(|m| m.id), Some(2610));
+    app.mark(2610, "collected");
+    app.refresh();
+    visible_label(&mut app, &ctx, size, "Район · 99 из 99");
+    visible_label(&mut app, &ctx, size, "Всё собрано");
+    app.undo();
+    app.refresh();
+    assert_eq!(app.target.as_ref().map(|m| m.id), Some(2610));
+    app.markers.retain(|m| m.id != 2610);
+    app.dirty = true;
+    app.refresh();
+    assert!(app.active().is_empty());
+    visible_label(&mut app, &ctx, size, "Исследование не завершено");
+    visible_label(&mut app, &ctx, size, "В базе не хватает точек");
+}
+
+#[test]
+fn efficient_route_is_the_same_on_both_layers_and_separate_floors() {
+    let Some((mut app, ctx)) = clean_app("efficient_route_is_the_same_on_both_layers_and_separate_floors", None) else { return };
+    let size = [1240., 850.];
+    app.set_nav("preset", json!(EFFICIENT));
+    app.set_nav("follow_layer", json!(true));
+    app.set_nav("layer", json!("surface"));
+    app.refresh();
+    let ids = |rows: &[Marker]| rows.iter().map(|m| m.id).collect::<HashSet<_>>();
+    let route = ids(&app.active());
+    assert_eq!(route.len(), 1021);
+    click_label(&mut app, &ctx, size, "Поверхность");
+    click_label(&mut app, &ctx, size, "Оба слоя");
+    app.refresh();
+    assert!(!app.follow_layer());
+    assert_eq!(ids(&app.map_points()), route);
+    let surface: HashSet<_> = app.active().iter().filter(|m| m.layer == "surface").map(|m| m.id).collect();
+    app.set_nav("layer", json!("surface"));
+    app.refresh();
+    let mut visible = ids(&app.map_points());
+    assert_eq!(visible.len(), surface.len());
+    assert_eq!(visible, surface);
+    assert!(visible.contains(&32) && !visible.contains(&2610));
+    app.set_nav("layer", json!("sewer"));
+    for level in 1..=4 {
+        app.set_nav("sewer_level", json!(level));
+        app.refresh();
+        let floor = ids(&app.map_points());
+        assert_eq!(floor, ids(&app.active()));
+        assert!(floor.is_subset(&route));
+        assert_eq!(floor.contains(&3395), level == 1);
+        assert_eq!(floor.contains(&2610), level == 1);
+        visible.extend(floor);
+    }
+    assert_eq!(visible, route);
+
+    // Сбор на каждом слое не должен заменять оставшиеся цели точками на пройденном слое.
+    for order in [[0, 1, 2, 3, 4], [4, 3, 2, 1, 0]] {
+        app.profile.states.clear();
+        let mut visited = HashSet::new();
+        for level in order {
+            app.set_nav("layer", json!(if level == 0 { "surface" } else { "sewer" }));
+            app.set_nav("sewer_level", json!(level.max(1)));
+            app.refresh();
+            for m in app.active() {
+                assert!(route.contains(&m.id) && visited.insert(m.id), "#{} на слое {level}", m.id);
+                app.profile.states.insert(m.id, "collected".into());
+            }
+        }
+        app.set_nav("layer", json!(""));
+        app.refresh();
+        assert_eq!(visited.len(), 1021);
+        assert!(app.active().is_empty());
+        assert_eq!((app.route_progress.done, app.route_progress.total), (1021, 1021));
+    }
+}
+
+#[test]
+fn efficient_route_resumes_from_saved_marks_and_finishes_in_the_ui() {
+    let Some((mut app, ctx)) = clean_app("efficient_route_resumes_from_saved_marks_and_finishes_in_the_ui", None) else { return };
+    let size = [1180., 820.];
+    assert!(app.profile.states.is_empty() && app.profile.history.is_empty());
+    click_label(&mut app, &ctx, size, "Сундуки");
+    click_label(&mut app, &ctx, size, EFFICIENT);
+    visible_label(&mut app, &ctx, size, "Город · 0 из 1021");
+    let route = app.active();
+    assert_eq!(route.len(), 1021);
+    let last = [32, 2610, 3395, 3879]; // посылка, два подземных сундука и уличный слух
+    assert!(last.iter().all(|id| route.iter().any(|m| m.id == *id)));
+
+    // Записываем журнал тем же способом, что и при переносе отметок. Два разных
+    // состояния в нём не должны засчитываться как собранные после перезапуска.
+    let taken: Vec<_> = route.iter().filter(|m| !last.contains(&m.id)).take(511).map(|m| (m.id, "collected".to_string())).collect();
+    assert_eq!(app.profile.apply_many(&taken, "тест").unwrap(), 511);
+    app.mark(2610, "postponed");
+    app.mark(3879, "review");
+    let saved = app.profile.states.clone();
+    drop(app);
+
+    let (mut app, ctx) = open_test_app(None);
+    visible_label(&mut app, &ctx, size, "Город · 511 из 1021");
+    assert_eq!(app.preset(), EFFICIENT);
+    assert_eq!(app.profile.states, saved);
+    let queue = app.queue_list("resume", 1021);
+    assert_eq!(queue.len(), 509);
+    assert_eq!(queue.last().unwrap().id, 2610);
+    assert_eq!(queue.iter().map(|m| m.id).collect::<HashSet<_>>().len(), queue.len());
+    assert!(queue.iter().all(|m| !matches!(app.profile.status(m.id), "collected" | "review")));
+
+    let more: Vec<_> = queue.iter().filter(|m| !last.contains(&m.id)).map(|m| (m.id, "collected".to_string())).collect();
+    assert_eq!(app.profile.apply_many(&more, "тест").unwrap(), 506);
+    app.mark(3879, "collected");
+    app.set_route_mode("plan");
+    wait_for_route(&mut app);
+    drop(app);
+
+    let (mut app, ctx) = open_test_app(None);
+    wait_for_route(&mut app);
+    visible_label(&mut app, &ctx, size, "Город · 1018 из 1021");
+    assert!(app.router.planned());
+    let queue = app.queue_list("resume", 1021);
+    assert_eq!(queue.len(), 3);
+    assert_eq!(queue.iter().map(|m| m.id).collect::<HashSet<_>>(), [32, 2610, 3395].into());
+    assert_eq!(queue.last().unwrap().id, 2610);
+    let collect = theme::with_icon(icon::CHECK, "Взято");
+    for (i, m) in queue.iter().enumerate() {
+        assert_eq!(app.target.as_ref().unwrap().id, m.id);
+        assert_eq!(app.route_progress.done, 1018 + i as i64);
+        click_label(&mut app, &ctx, size, &collect);
+        assert_eq!(app.profile.status(m.id), "collected");
+    }
+    visible_label(&mut app, &ctx, size, "100%");
+    visible_label(&mut app, &ctx, size, "Всё собрано");
+    assert!(app.active().is_empty() && app.target.is_none());
+    app.undo();
+    visible_label(&mut app, &ctx, size, "Город · 1020 из 1021");
+    assert_eq!(app.profile.status(2610), "postponed");
+    assert_eq!(app.target.as_ref().unwrap().id, 2610);
+    click_label(&mut app, &ctx, size, &collect);
+    drop(app);
+
+    let (mut app, ctx) = open_test_app(None);
+    visible_label(&mut app, &ctx, size, "Город · 1021 из 1021");
+    assert!(app.active().is_empty() && app.target.is_none());
+    assert!(app.profile.states.values().all(|s| s == "collected"));
 }

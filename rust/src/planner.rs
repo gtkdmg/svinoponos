@@ -268,6 +268,12 @@ pub fn plan_route(markers: &[Marker], start: Option<(f64, f64)>, start_layer: &s
 /// Из точек одной группы (район + вид задания) оставить `keep`: сначала надёжные по статусу,
 /// среди равных — те, до которых ближе идти от остальных точек группы. Порядок исходный.
 pub fn prune_surplus(candidates: &[Marker], keep: i64) -> Vec<Marker> {
+    prune_surplus_with_taken(candidates, keep, &[])
+}
+
+/// Уже пройденные соседи остаются ориентирами для расстояний. Иначе после каждой
+/// отметки отбор меняется и зовёт на только что пройденный слой за запасной точкой.
+pub(crate) fn prune_surplus_with_taken(candidates: &[Marker], keep: i64, taken: &[&Marker]) -> Vec<Marker> {
     if keep <= 0 {
         return vec![];
     }
@@ -279,7 +285,8 @@ pub fn prune_surplus(candidates: &[Marker], keep: i64) -> Vec<Marker> {
         .iter()
         .enumerate()
         .map(|(i, a)| {
-            candidates.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, b)| a.dist2d(b.x, b.y)).fold(f64::INFINITY, f64::min)
+            candidates.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, b)| b)
+                .chain(taken.iter().copied()).map(|b| a.dist2d(b.x, b.y)).fold(f64::INFINITY, f64::min)
         })
         .collect();
     let mut idx: Vec<usize> = (0..candidates.len()).collect();

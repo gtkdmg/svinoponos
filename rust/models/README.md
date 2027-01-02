@@ -1,6 +1,6 @@
 # Модели распознавания
 
-Для сборки SvinoPonos 2.2.8 нужны две модели PaddleOCR PP-OCRv4 в формате ONNX (Apache License 2.0).
+Для сборки SvinoPonos 2.2.9 нужны две модели PaddleOCR PP-OCRv4 в формате ONNX (Apache License 2.0).
 Скопируйте их из папки `models` рабочего архива в `rust\models`.
 
 - `ch_PP-OCRv4_det_infer.onnx`

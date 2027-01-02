@@ -122,6 +122,13 @@ struct Toast {
     at: Instant,
 }
 
+#[derive(Default)]
+struct RouteProgress {
+    done: i64,
+    total: i64,
+    missing: bool,
+}
+
 struct RouteCard {
     name: String,
     left: usize,
@@ -192,7 +199,7 @@ pub struct App {
     queue_view: QueueView,
     routes: Vec<RouteCard>,
     category_count: usize,
-    collected_count: usize,
+    route_progress: RouteProgress,
     pool: Vec<Marker>,
     state: std::sync::Arc<HashMap<i64, String>>,
     dirty: bool,
@@ -289,7 +296,7 @@ impl App {
             queue_view: QueueView::Remaining,
             routes: vec![],
             category_count: 0,
-            collected_count: 0,
+            route_progress: RouteProgress::default(),
             pool: vec![],
             state: Default::default(),
             dirty: true,
@@ -575,32 +582,33 @@ impl App {
         };
         let following = self.follow_layer() && self.tracked().is_some();
         let level = self.level();
+        let all_layers = layer.is_empty() || (efficient && self.follow_layer() && !following && level == 0);
         let f = Filter {
             types: Types::from_preset(types.map(|s| s.into_iter().collect::<Vec<_>>()).as_deref()),
             districts: (!district.is_empty()).then(|| [district].into()),
-            layer: if (efficient && self.follow_layer() && !following && level == 0) || layer.is_empty() { None } else { Some(layer) },
+            layer: (!efficient && !all_layers).then(|| layer.clone()),
             statuses: Some(statuses),
             id_query: None,
         };
+        let mut base = markers::filter_markers(self.markers.iter().filter(|m| !hidden.contains(m)), &f);
+        if efficient {
+            // Сначала общий маршрут. Иначе каждый этаж заново расходует лимит всего района.
+            base.retain(|m| exploration::counts_on_layer(m));
+            let st = |id: i64| self.st(id);
+            let active: Vec<_> = base.iter().copied().filter(|m| matches!(st(m.id).as_str(), "remaining" | "postponed"))
+                .cloned().collect();
+            let keep: HashSet<_> = exploration::quota_active(&self.markers, st, glossary::district_en, &active)
+                .into_iter().map(|m| m.id).collect();
+            base.retain(|m| (all_layers || m.layer == layer) && (keep.contains(&m.id) || matches!(st(m.id).as_str(), "collected" | "review")));
+        }
         let underground = self.tracked().filter(|_| following || level != 0).and_then(|p| p.floor)
             .filter(|&i| crate::sewer::Mode::from_config(&self.cfg.data).allows(Some(i)));
-        let base: Vec<Marker> = markers::filter_markers(self.markers.iter().filter(|m| !hidden.contains(m)), &f)
-            .into_iter().filter(|m| {
-                if let Some(i) = underground {
-                    return self.map.shift.on_floor(m, i);
-                }
-                level == 0 || self.map.shift.floor(m).is_none_or(|i| {
-                    let floor = &crate::sewer::FLOORS[i];
-                    floor.level == level
-                })
-            }).cloned().collect();
-        if !efficient {
-            return base;
-        }
-        let st = |id: i64| self.st(id);
-        let active: Vec<Marker> = base.iter().filter(|m| matches!(st(m.id).as_str(), "remaining" | "postponed")).cloned().collect();
-        let keep: HashSet<i64> = exploration::quota_active(&self.markers, st, glossary::district_en, &active).iter().map(|m| m.id).collect();
-        base.into_iter().filter(|m| keep.contains(&m.id) || matches!(st(m.id).as_str(), "collected" | "review")).collect()
+        base.into_iter().filter(|m| {
+            if let Some(i) = underground {
+                return self.map.shift.on_floor(m, i);
+            }
+            level == 0 || self.map.shift.floor(m).is_none_or(|i| crate::sewer::FLOORS[i].level == level)
+        }).cloned().collect()
     }
 
     fn refresh(&mut self) {
@@ -631,7 +639,29 @@ impl App {
         self.pool = self.pool_for(&self.preset(), &hidden);
         let types: HashSet<_> = self.pool.iter().map(|m| m.type_id).collect();
         self.category_count = types.into_iter().map(target_settings::category).collect::<HashSet<_>>().len();
-        self.collected_count = self.pool.iter().filter(|m| self.state[&m.id] == "collected").count();
+        // В эффективном маршруте очередь зависит от фильтров, а исследование — от всего журнала.
+        self.route_progress = if self.preset() == EFFICIENT {
+            let district = glossary::district_en(&self.nav_str("district"));
+            let rows = exploration::progress(&self.markers, |id| self.state[&id].clone(), glossary::district_en);
+            let mut result = RouteProgress::default();
+            for (name, row) in rows {
+                if !district.is_empty() && name != district {
+                    continue;
+                }
+                for (_, [done, total, have]) in row {
+                    result.done += done;
+                    result.total += total;
+                    result.missing |= have < total;
+                }
+            }
+            result
+        } else {
+            RouteProgress {
+                done: self.pool.iter().filter(|m| self.state[&m.id] == "collected").count() as i64,
+                total: self.pool.len() as i64,
+                missing: false,
+            }
+        };
         self.ensure_plan();
         self.retarget();
     }

@@ -70,6 +70,10 @@ echo ---- обязательные тесты
 cargo test --release --locked || exit /b 1
 echo ---- обязательные тесты OCR с моделями из комплекта
 cargo test --release --locked --test screen -- --ignored || exit /b 1
+if exist "tests\data\navigation\" (
+  echo ---- проверка навигации на локальных фрагментах карты
+  cargo test --release --locked --test locate -- --ignored || exit /b 1
+)
 rem cargo test может подменить exe в target сборкой с тестовыми зависимостями.
 echo ---- сборка обычных исполняемых файлов после тестов
 cargo build --release --locked || exit /b 1

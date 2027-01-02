@@ -424,6 +424,80 @@ fn prune_surplus_prefers_trusted_and_close() {
 }
 
 #[test]
+fn exploration_targets_match_sources_without_changing_saved_ids() {
+    let root = root().join("rust");
+    let csv = root.join("data/bundled/markers_merged.csv");
+    let (rows, warnings) = markers::load_markers_raw(&csv).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let tracker = std::fs::read_to_string(root.join("tests/data/importer/tracker_2026-12.json")).unwrap();
+    let raw = serde_json::from_str(&tracker).unwrap();
+    let points = svinoponos::importer::tracker_points(&raw, false, &mut Default::default());
+    let row = |id| rows.iter().find(|m| m.id == id).unwrap();
+    for id in [2263, 2269, 2280, 2281, 2289, 2300, 2301, 2302, 2303, 3250] {
+        let m = row(id);
+        let p = points.iter().find(|p| p.sid == m.extra["tracker_id"]).unwrap();
+        assert!(matches!(p.type_id, 7 | 9 | 10 | 48) && m.dist2d(p.x, p.y) < 20.);
+        assert_eq!((m.type_id, &m.type_ru, &m.type_en), (p.type_id, &p.type_ru, &p.type_en), "#{id}");
+    }
+    // У этих двух записей категории трекера расходятся с типом на карте источника.
+    for (id, tracker_type, wiki, kind, en) in [
+        (2278, 7, "5000011121001", 10, "Grid Shutdown"),
+        (2304, 9, "5000011224601", 48, "Spinotrode Reactivation"),
+    ] {
+        let m = row(id);
+        let p = points.iter().find(|p| p.sid == m.extra["tracker_id"]).unwrap();
+        assert_eq!(p.type_id, tracker_type);
+        assert_eq!((m.extra["wiki_id"].as_str(), m.type_id, m.type_en.as_str()), (wiki, kind, en));
+    }
+    assert_eq!((row(2078).extra["wiki_id"].as_str(), row(2078).district.as_str()), ("103067", "Феликс"));
+    for (id, name, floor) in [
+        (2593, "North Church Quarter", "sewer-church-north"), (2594, "North Church Quarter", "sewer-church-north"),
+        (2595, "North Church Quarter", "sewer-church-north"), (2610, "South Church Quarter", "sewer-church-south"),
+        (2667, "Meadow", "sewer-park"), (2669, "Meadow", "sewer-park"),
+        (3247, "Central Toroid", "sewer-four-crowns-1"), (3395, "Central Toroid", "sewer-four-crowns-1"),
+    ] {
+        let m = row(id);
+        let p = points.iter().find(|p| p.sid == m.extra["tracker_id"]).unwrap();
+        assert_eq!(p.sewer_floor, floor);
+        assert_eq!(m.layer, "sewer");
+        assert_eq!(glossary::district_en(&m.district), name);
+        assert_eq!(m.type_id, p.type_id);
+    }
+    // Вся последовательность посылок от запада до южной Аднотации.
+    for id in 25..=32 {
+        assert_eq!(row(id).extra["wiki_id"], (100025 + id).to_string());
+        assert_eq!(glossary::district_en(&row(id).district), "Finance Quarter");
+    }
+    assert_eq!(row(2548).status, svinoponos::importer::REMOVED_ON_TRACKER);
+}
+
+#[test]
+fn existing_exploration_csv_keeps_user_data_and_unrelated_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("markers_merged.csv");
+    let original = concat!(
+        "id,x,y,z,zone,type_id,type_ru,status,hint,note,type_en,layer,sources,gg_id,wiki_id,street,tracker_id\n",
+        "2300,3098.8,2619.8,0,Первая корона,6,Загадка,verified,Моя подсказка,Пометка,Puzzles (Mini Enigma),surface,tracker;silverpalace.gg;wiki,t11244601,5000011244601,Four Crowns Street,2300\n",
+        "32,3798.1,3110.5,0,Центральный тороид,17,Посылка,verified,,,Lost Packages,surface,tracker;silverpalace.gg;wiki,100057,100057,Four Crowns Street,32\n",
+        "2610,5061.2,2430,-1,Канализация · Бутик,2,Обычный сундук,verified,,,Basic Chest,sewer,tracker;silverpalace.gg;wiki,109059,6000000002610,Dayfair Way,2610\n",
+        "3395,3072.5,2652.3,-1,Канализация · Первая корона,3,Богатый сундук,verified,,,Fine Chest,sewer,tracker;silverpalace.gg;wiki,111060,111060,Four Crowns Street,3395\n",
+        "2301,10,12,0,Первая корона,6,Своя точка,verified,,,Custom,surface,local,,,,2301\n",
+        "2302,100,115,0,Первая корона,6,Своя точка,verified,,,Custom,surface,tracker,,99999,,201\n"
+    );
+    std::fs::write(&path, original).unwrap();
+    let (m, w) = markers::load_markers(&path).unwrap();
+    assert!(w.is_empty());
+    assert_eq!(m.len(), 6);
+    assert_eq!((m[0].id, m[0].type_id, m[0].x), (2300, 48, 3098.8));
+    assert_eq!((&*m[0].hint, &*m[0].note), ("Моя подсказка", "Пометка"));
+    assert_eq!(m[1].district, "Финансовый квартал");
+    assert_eq!(m[2].zone, "Канализация · Южный церковный квартал");
+    assert_eq!(m[3].district, "Центральный тороид");
+    assert!(m[4..].iter().all(|r| r.type_id == 6 && r.type_ru == "Своя точка"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+}
+
+#[test]
 fn quota_active_drops_points_the_game_does_not_ask_for() {
     home();
     let (ms, _) = markers::load_markers(&root().join("rust").join("data").join("bundled").join("markers_merged.csv")).unwrap();
@@ -434,8 +508,31 @@ fn quota_active_drops_points_the_game_does_not_ask_for() {
     };
     let pool: Vec<Marker> = markers::filter_markers(&ms, &f).into_iter().cloned().collect();
     let need = exploration::quota_active(&ms, |_| "remaining".into(), glossary::district_en, &pool);
-    assert!(!need.is_empty() && need.len() <= pool.len());
+    assert_eq!(need.len(), 1021);
+    let grids: Vec<_> = need.iter().filter(|m| m.type_id == 10).collect();
+    assert_eq!(grids.len(), 34);
+    assert!(grids.iter().all(|m| m.status == "verified"));
+    assert_eq!(need.iter().filter(|m| m.type_id == 101 && m.layer == "surface").count(), 20);
+    let sewer_chests = |district: &str| need.iter().filter(|m| m.layer == "sewer" && m.district == district
+        && matches!(m.type_id, 2 | 3 | 4 | 16)).map(|m| m.id).collect::<HashSet<_>>();
+    assert_eq!(sewer_chests("Луг"), [2666, 2667, 2668, 2669].into());
+    assert_eq!(sewer_chests("Северный церковный квартал").len(), 5);
+    assert_eq!(sewer_chests("Южный церковный квартал").len(), 6);
+    assert_eq!(sewer_chests("Центральный тороид").len(), 45);
+    assert!(sewer_chests("Набережная").is_empty());
     let data = exploration::load();
+    let types: std::collections::HashMap<_, _> = exploration::kind_type().into_iter().collect();
+    let mut counts = std::collections::HashMap::new();
+    for m in &need {
+        *counts.entry((m.type_id, glossary::district_en(&m.district))).or_insert(0i64) += 1;
+    }
+    for (kind, row) in &data {
+        for district in exploration::districts_en() {
+            let actual = counts.remove(&(types[kind], district.clone())).unwrap_or(0);
+            assert_eq!(actual, row.per_district.get(&district).copied().unwrap_or(0), "{kind} / {district}");
+        }
+    }
+    assert!(counts.is_empty());
     let total = data.iter().find(|(k, _)| k == "basic-chest").unwrap().1.per_district["Riverside"] as usize;
     let group: Vec<&Marker> = pool.iter().filter(|m| m.type_id == 2 && glossary::district_en(&m.district) == "Riverside").collect();
     assert!(group.len() >= total);
@@ -521,10 +618,13 @@ fn dedupe_real_base() {
     assert_eq!((m.layer.as_str(), m.type_id), ("sewer", 3));
     let m = ms.iter().find(|m| m.id == 3717).unwrap();
     assert_eq!((m.extra["gg_id"].as_str(), m.extra["sources"].as_str()), ("t11210901", "tracker;silverpalace.gg;wiki"));
-    // счётчики silverpalace.life/database/exploration: после склейки совпадают
+    // Состав базы после склейки. Число целей маршрута проверяем отдельно по каждому району.
     let count = |t: i64| ms.iter().filter(|m| m.type_id == t).count();
     assert_eq!(count(15), 13); // противники: было 17, у life 12 (ещё одна пара дальше 16 ед.)
-    assert_eq!(count(10), 34); // отключение сети: было 42, у life 34
+    // 34 подтверждённых отключения сети и четыре запасные записи из вторичных источников.
+    assert_eq!(count(10), 38);
+    assert_eq!(ms.iter().filter(|m| m.type_id == 10 && m.status == "verified").count(), 34);
+    assert_eq!(ms.iter().filter(|m| m.type_id == 10 && m.status == "site").count(), 4);
     assert_eq!(count(53), 7); // реставрация руин: было 10, у life 7
     assert_eq!(count(50), 6); // коллективные кошмары: было 10, у life 6
     assert_eq!(count(102), 129); // слухи не трогаем: 129 = life

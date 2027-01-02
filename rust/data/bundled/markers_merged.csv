@@ -14,7 +14,7 @@
 29,2834.50,3265.30,0,Финансовый квартал,17,Посылка,verified,,,Lost Packages,surface,tracker;silverpalace.gg;wiki,100054,100054,Four Crowns Street,29
 30,3025.40,3249.70,0,Финансовый квартал,17,Посылка,verified,,,Lost Packages,surface,tracker;silverpalace.gg;wiki,100055,100055,Four Crowns Street,30
 31,3115.80,3443.80,0,Финансовый квартал,17,Посылка,verified,,,Lost Packages,surface,tracker;silverpalace.gg;wiki,100056,100056,Four Crowns Street,31
-32,2774.10,3110.50,0,Центральный тороид,17,Посылка,verified,,,Lost Packages,surface,tracker;silverpalace.gg;wiki,100057,100057,Four Crowns Street,32
+32,2774.10,3110.50,0,Финансовый квартал,17,Посылка,verified,,,Lost Packages,surface,tracker;silverpalace.gg;wiki,100057,100057,Four Crowns Street,32
 106,4479.80,1202.00,0,Феликс,17,Посылка,verified,,,Lost Packages,surface,tracker;silverpalace.gg;wiki,102009,102009,Morgue Street,106
 107,4479.50,1428.80,0,Феликс,17,Посылка,verified,,,Lost Packages,surface,tracker;silverpalace.gg;wiki,102027,102027,Morgue Street,107
 113,4178.10,1427.50,0,Феликс,17,Посылка,verified,,,Lost Packages,surface,tracker;silverpalace.gg;wiki,104018,104018,Morgue Street,113
@@ -412,7 +412,7 @@
 2075,3871.30,3246.10,0,Страж,1,Сундук,removed_on_tracker,,,Treasure,surface,tracker,,,,2075
 2076,3815.40,603.00,0,Набережная,16,Праздничный сундук,verified,,,Festive Chests,surface,tracker;silverpalace.gg;wiki,103057,103057,Morgue Street,2076
 2077,4355.10,535.70,0,Набережная,16,Праздничный сундук,verified,,,Festive Chests,surface,tracker;silverpalace.gg;wiki,103059,103059,Morgue Street,2077
-2078,4006.80,1041.40,0,Набережная,16,Праздничный сундук,verified,,,Festive Chests,surface,tracker;silverpalace.gg;wiki,103067,103067,Morgue Street,2078
+2078,4006.80,1041.40,0,Феликс,16,Праздничный сундук,verified,,,Festive Chests,surface,tracker;silverpalace.gg;wiki,103067,103067,Morgue Street,2078
 2080,2997.50,3344.20,0,Финансовый квартал,16,Праздничный сундук,verified,,,Festive Chests,surface,tracker;silverpalace.gg;wiki,300101,300101,Four Crowns Street,2080
 2082,2157.70,2999.90,0,Финансовый квартал,16,Праздничный сундук,verified,,,Festive Chests,surface,tracker;silverpalace.gg;wiki,300103,300103,Four Crowns Street,2082
 2084,2862.10,3015.10,0,Центральный тороид,16,Праздничный сундук,verified,,,Festive Chests,surface,tracker;silverpalace.gg;wiki,301001,301001,Four Crowns Street,2084
@@ -505,13 +505,13 @@
 2255,3527.20,684.10,0,Набережная,18,Почтовый ящик,verified,,,Postbox,surface,tracker;silverpalace.gg;wiki,303008,303008,Morgue Street,2255
 2256,3783.70,688.20,0,Набережная,18,Почтовый ящик,verified,,,Postbox,surface,tracker;silverpalace.gg;wiki,303009,303009,Morgue Street,2256
 2257,3990.90,709.00,0,Набережная,18,Почтовый ящик,verified,,,Postbox,surface,tracker;silverpalace.gg;wiki,303010,303010,Morgue Street,2257
-2263,3024.70,3428.40,0,Финансовый квартал,6,Загадка,verified,,,Puzzles (Mini Enigma),surface,tracker;silverpalace.gg;wiki,t11231001,5000011231001,Four Crowns Street,3942
+2263,3024.70,3428.40,0,Финансовый квартал,10,Отключение сети,verified,,,Grid Shutdown,surface,tracker;silverpalace.gg;wiki,t11231001,5000011231001,Four Crowns Street,3942
 2264,2161.50,3284.60,0,Финансовый квартал,10,Отключение сети,verified,,,Grid Shutdown,surface,tracker;silverpalace.gg;wiki,t11231002,5000011231002,Four Crowns Street,2264
 2265,1794.70,3309.60,0,Финансовый квартал,10,Отключение сети,verified,,,Grid Shutdown,surface,tracker;silverpalace.gg;wiki,t11231003,5000011231003,Four Crowns Street,2265
 2266,2495.70,3385.30,0,Финансовый квартал,10,Отключение сети,verified,,,Grid Shutdown,surface,tracker;silverpalace.gg;wiki,t11231004,5000011231004,Four Crowns Street,2266
 2267,2573.70,3173.20,0,Финансовый квартал,48,Активация спинотрода,community,,,Spinotrode Reactivation,surface,tracker;silverpalace.gg;wiki,t11234602,5000011234602,Four Crowns Street,2267
 2268,1958.10,3188.70,0,Финансовый квартал,48,Активация спинотрода,verified,Hit the right spots on the house in the correct order,,Spinotrode Reactivation,surface,tracker;silverpalace.gg;wiki,t11234601,5000011234601,Four Crowns Street,2268
-2269,2396.80,2492.00,0,Центральный тороид,6,Загадка,verified,,,Puzzles (Mini Enigma),surface,tracker;silverpalace.gg;wiki,t11264601,5000011264601,Four Crowns Street,2269
+2269,2396.80,2492.00,0,Центральный тороид,48,Активация спинотрода,verified,,,Spinotrode Reactivation,surface,tracker;silverpalace.gg;wiki,t11264601,5000011264601,Four Crowns Street,2269
 2271,2342.10,3010.60,0,Центральный тороид,48,Активация спинотрода,verified,,,Spinotrode Reactivation,surface,tracker,,,,2271
 2272,4431.10,1168.60,0,Феликс,10,Отключение сети,verified,,,Grid Shutdown,surface,tracker;silverpalace.gg;wiki,t9021,5000000009021,Morgue Street,2272
 2273,4173.60,531.70,0,Набережная,10,Отключение сети,verified,,,Grid Shutdown,surface,tracker;silverpalace.gg;wiki,t11111002,5000011111002,Morgue Street,2273
@@ -519,17 +519,17 @@
 2275,4589.60,648.80,0,Набережная,10,Отключение сети,verified,face the south and the box is on your right (another rooftop),,Grid Shutdown,surface,tracker,,,,2275
 2276,4369.60,1726.50,0,Феликс,10,Отключение сети,verified,,,Grid Shutdown,surface,tracker;silverpalace.gg;wiki,t9009,5000000009009,Morgue Street,2276
 2277,4096.20,1316.90,0,Феликс,10,Отключение сети,verified,,,Grid Shutdown,surface,tracker;silverpalace.gg;wiki,t9020,5000000009020,Morgue Street,2277
-2278,3417.30,1762.90,0,Феликс,7,Лабиринт,verified,The core is to the right immediately after grappling up,,Wallborne Maze,surface,tracker;silverpalace.gg;wiki,t11121001,5000011121001,Morgue Street,2278
+2278,3417.30,1762.90,0,Феликс,10,Отключение сети,verified,The core is to the right immediately after grappling up,,Grid Shutdown,surface,tracker;silverpalace.gg;wiki,t11121001,5000011121001,Morgue Street,2278
 2279,3965.30,2136.10,0,Бутик,10,Отключение сети,verified,,,Grid Shutdown,surface,tracker;silverpalace.gg;wiki,t11211001,5000011211001,Four Crowns Street,2279
-2280,3475.70,2438.30,0,Бутик,6,Загадка,verified,,,Puzzles (Mini Enigma),surface,tracker;silverpalace.gg;wiki,t11211002,5000011211002,Four Crowns Street,3943
-2281,3714.00,2008.70,0,Бутик,6,Загадка,verified,,,Puzzles (Mini Enigma),surface,tracker,,,,2281
+2280,3475.70,2438.30,0,Бутик,10,Отключение сети,verified,,,Grid Shutdown,surface,tracker;silverpalace.gg;wiki,t11211002,5000011211002,Four Crowns Street,3943
+2281,3714.00,2008.70,0,Бутик,48,Активация спинотрода,verified,,,Spinotrode Reactivation,surface,tracker,,,,2281
 2282,3961.70,2393.70,0,Бутик,48,Активация спинотрода,verified,,,Spinotrode Reactivation,surface,tracker;silverpalace.gg;wiki,t11214602,5000011214602,Four Crowns Street,2282
 2283,4968.00,612.80,0,Северный церковный квартал,10,Отключение сети,verified,,,Grid Shutdown,surface,tracker,,,,2283
 2284,4890.00,1566.70,0,Северный церковный квартал,10,Отключение сети,verified,,,Grid Shutdown,surface,tracker;silverpalace.gg;wiki,t11411002,5000011411002,Dayfair Way,2284
 2285,2673.30,1722.40,0,Квартал филиала UMI,48,Активация спинотрода,verified,,,Spinotrode Reactivation,surface,tracker;silverpalace.gg;wiki,t11252301,5000011252301,Four Crowns Street,2285
 2286,2479.70,1734.20,0,Квартал филиала UMI,10,Отключение сети,verified,,,Grid Shutdown,surface,tracker;silverpalace.gg;wiki,t11251002,5000011251002,Four Crowns Street,2286
 2287,3194.30,1996.00,0,Квартал филиала UMI,10,Отключение сети,verified,,,Grid Shutdown,surface,tracker;silverpalace.gg;wiki,t11251001,5000011251001,Four Crowns Street,2287
-2289,3266.80,1942.30,0,Квартал филиала UMI,6,Загадка,verified,,,Puzzles (Mini Enigma),surface,tracker;silverpalace.gg;wiki,t11252302,5000011252302,Four Crowns Street,2289
+2289,3266.80,1942.30,0,Квартал филиала UMI,48,Активация спинотрода,verified,,,Spinotrode Reactivation,surface,tracker;silverpalace.gg;wiki,t11252302,5000011252302,Four Crowns Street,2289
 2290,2340.90,1049.80,0,Мостовой форпост,10,Отключение сети,verified,,,Grid Shutdown,surface,tracker;silverpalace.gg;wiki,t11141001,5000011141001,Morgue Street,2290
 2291,1960.60,1112.50,0,Мостовой форпост,10,Отключение сети,verified,,,Grid Shutdown,surface,tracker;silverpalace.gg;wiki,t11141002,5000011141002,Morgue Street,2291
 2292,4762.20,2010.30,0,Южный церковный квартал,10,Отключение сети,verified,,,Grid Shutdown,surface,tracker;silverpalace.gg;wiki,t9011,5000000009011,Dayfair Way,2292
@@ -540,11 +540,11 @@
 2297,2005.40,2356.80,0,Первая корона,10,Отключение сети,verified,,,Grid Shutdown,surface,tracker,,,,2297
 2298,1768.20,2743.50,0,Первая корона,10,Отключение сети,verified,,,Grid Shutdown,surface,tracker,,,,2298
 2299,1987.60,2752.10,0,Первая корона,10,Отключение сети,verified,,,Grid Shutdown,surface,tracker,,,,2299
-2300,2074.80,2619.80,0,Первая корона,6,Загадка,verified,,,Puzzles (Mini Enigma),surface,tracker;silverpalace.gg;wiki,t11244601,5000011244601,Four Crowns Street,2300
-2301,1699.40,2886.50,0,Первая корона,6,Загадка,verified,,,Puzzles (Mini Enigma),surface,tracker;silverpalace.gg;wiki,t11244602,5000011244602,Four Crowns Street,2301
-2302,1599.30,2479.70,0,Первая корона,6,Загадка,verified,,,Puzzles (Mini Enigma),surface,tracker;silverpalace.gg;wiki,t11244603,5000011244603,Four Crowns Street,2302
-2303,3492.90,2660.80,0,Страж,6,Загадка,verified,,,Puzzles (Mini Enigma),surface,tracker,,,,2303
-2304,3889.20,3041.30,0,Страж,6,Загадка,verified,,,Puzzles (Mini Enigma),surface,tracker;silverpalace.gg;wiki,t11224601,5000011224601,Four Crowns Street,2304
+2300,2074.80,2619.80,0,Первая корона,48,Активация спинотрода,verified,,,Spinotrode Reactivation,surface,tracker;silverpalace.gg;wiki,t11244601,5000011244601,Four Crowns Street,2300
+2301,1699.40,2886.50,0,Первая корона,48,Активация спинотрода,verified,,,Spinotrode Reactivation,surface,tracker;silverpalace.gg;wiki,t11244602,5000011244602,Four Crowns Street,2301
+2302,1599.30,2479.70,0,Первая корона,48,Активация спинотрода,verified,,,Spinotrode Reactivation,surface,tracker;silverpalace.gg;wiki,t11244603,5000011244603,Four Crowns Street,2302
+2303,3492.90,2660.80,0,Страж,10,Отключение сети,verified,,,Grid Shutdown,surface,tracker,,,,2303
+2304,3889.20,3041.30,0,Страж,48,Активация спинотрода,verified,,,Spinotrode Reactivation,surface,tracker;silverpalace.gg;wiki,t11224601,5000011224601,Four Crowns Street,2304
 2305,3290.10,2853.70,0,Центральный тороид,10,Отключение сети,verified,,,Grid Shutdown,surface,tracker;silverpalace.gg;wiki,t11261001,5000011261001,Four Crowns Street,2305
 2306,2398.00,2343.70,0,Центральный тороид,10,Отключение сети,verified,,,Grid Shutdown,surface,tracker;silverpalace.gg;wiki,t11261002,5000011261002,Four Crowns Street,2306
 2307,2717.50,2163.50,0,Центральный тороид,10,Отключение сети,verified,,,Grid Shutdown,surface,tracker;silverpalace.gg;wiki,t11261003,5000011261003,Four Crowns Street,2307
@@ -743,9 +743,9 @@
 2590,5156.40,1834.90,0,Северный церковный квартал,4,Роскошный сундук,verified,,,Luxury Chest,surface,tracker;silverpalace.gg;wiki,106057,106057,Dayfair Way,2590
 2591,5478.30,665.50,0,Северный церковный квартал,2,Обычный сундук,verified,,,Basic Chest,surface,tracker;silverpalace.gg;wiki,106066,106066,Dayfair Way,2591
 2592,4744.00,905.30,-1,Канализация · Северный церковный квартал,3,Богатый сундук,verified,Accessible after beating monsters,,Fine Chest,sewer,tracker;silverpalace.gg;wiki,106068,6000000002592,Dayfair Way,2592
-2593,4727.00,784.80,-1,Канализация · Набережная,3,Богатый сундук,verified,,,Fine Chest,sewer,tracker;wiki,,6000000002593,,2593
-2594,4739.20,794.10,-1,Канализация · Набережная,2,Обычный сундук,verified,Accessible after beating monsters,,Basic Chest,sewer,tracker;silverpalace.gg;wiki,106070,6000000002594,Dayfair Way,2594
-2595,4659.30,1194.20,-1,Канализация · Феликс,2,Обычный сундук,verified,,,Basic Chest,sewer,tracker;silverpalace.gg;wiki,106071,6000000002595,Dayfair Way,2595
+2593,4727.00,784.80,-1,Канализация · Северный церковный квартал,3,Богатый сундук,verified,,,Fine Chest,sewer,tracker;wiki,,6000000002593,,2593
+2594,4739.20,794.10,-1,Канализация · Северный церковный квартал,2,Обычный сундук,verified,Accessible after beating monsters,,Basic Chest,sewer,tracker;silverpalace.gg;wiki,106070,6000000002594,Dayfair Way,2594
+2595,4659.30,1194.20,-1,Канализация · Северный церковный квартал,2,Обычный сундук,verified,,,Basic Chest,sewer,tracker;silverpalace.gg;wiki,106071,6000000002595,Dayfair Way,2595
 2596,4731.90,1091.00,-1,Канализация · Северный церковный квартал,4,Роскошный сундук,verified,,,Luxury Chest,sewer,tracker;silverpalace.gg;wiki,106072,6000000002596,Dayfair Way,2596
 2597,2246.10,1818.60,0,Квартал филиала UMI,2,Обычный сундук,verified,,,Basic Chest,surface,tracker;silverpalace.gg;wiki,107030,107030,Four Crowns Street,2597
 2599,1734.90,847.50,0,Мостовой форпост,3,Богатый сундук,verified,on top of the tower,,Fine Chest,surface,tracker;silverpalace.gg;wiki,108007,108007,Morgue Street,2599
@@ -758,7 +758,7 @@
 2607,4843.40,2011.10,0,Южный церковный квартал,4,Роскошный сундук,verified,,,Luxury Chest,surface,tracker;silverpalace.gg;wiki,109052,109052,Dayfair Way,2607
 2608,4561.10,2235.20,0,Южный церковный квартал,2,Обычный сундук,verified,,,Basic Chest,surface,tracker;silverpalace.gg;wiki,109053,109053,Dayfair Way,2608
 2609,4454.30,2290.40,0,Южный церковный квартал,4,Роскошный сундук,verified,,,Luxury Chest,surface,tracker;silverpalace.gg;wiki,109054,109054,Dayfair Way,2609
-2610,4037.20,2430.00,-1,Канализация · Бутик,2,Обычный сундук,verified,In the underground,,Basic Chest,sewer,tracker;silverpalace.gg;wiki,109059,6000000002610,Dayfair Way,2610
+2610,4037.20,2430.00,-1,Канализация · Южный церковный квартал,2,Обычный сундук,verified,In the underground,,Basic Chest,sewer,tracker;silverpalace.gg;wiki,109059,6000000002610,Dayfair Way,2610
 2611,4212.70,2398.60,-1,Канализация · Южный церковный квартал,2,Обычный сундук,verified,Found in the sewers,,Basic Chest,sewer,tracker;silverpalace.gg;wiki,109062,6000000002611,Dayfair Way,2611
 2612,4254.40,2364.70,-1,Канализация · Южный церковный квартал,2,Обычный сундук,verified,In the underground.,,Basic Chest,sewer,tracker;silverpalace.gg;wiki,109065,6000000002612,Dayfair Way,2612
 2613,4819.00,2054.40,0,Южный церковный квартал,3,Богатый сундук,verified,,,Fine Chest,surface,tracker;silverpalace.gg;wiki,109067,109067,Dayfair Way,2613
@@ -815,9 +815,9 @@
 2664,3023.10,2671.30,-1,Канализация · Центральный тороид,3,Богатый сундук,verified,,,Fine Chest,sewer,tracker;silverpalace.gg;wiki,115507,6000000002664,Four Crowns Street,2664
 2665,3058.10,2895.00,-1,Канализация · Центральный тороид,4,Роскошный сундук,verified,,,Luxury Chest,sewer,tracker;silverpalace.gg;wiki,115508,6000000002665,Four Crowns Street,2665
 2666,2496.60,655.70,-1,Канализация · Луг,3,Богатый сундук,verified,Only appears after something nearby is solved or triggered (game data).,,Fine Chest,sewer,tracker;silverpalace.gg;wiki,11130404,6000000002666,Morgue Street,2666
-2667,3381.10,810.60,-1,Канализация · Набережная,4,Роскошный сундук,verified,Only appears after something nearby is solved or triggered (game data).,,Luxury Chest,sewer,tracker;silverpalace.gg;wiki,111304081,6000000002667,Morgue Street,2667
+2667,3381.10,810.60,-1,Канализация · Луг,4,Роскошный сундук,verified,Only appears after something nearby is solved or triggered (game data).,,Luxury Chest,sewer,tracker;silverpalace.gg;wiki,111304081,6000000002667,Morgue Street,2667
 2668,2991.20,766.10,-1,Канализация · Луг,3,Богатый сундук,verified,,,Fine Chest,sewer,tracker;silverpalace.gg;wiki,111304082,6000000002668,Morgue Street,2668
-2669,3380.60,804.10,-1,Канализация · Набережная,2,Обычный сундук,verified,Only appears after something nearby is solved or triggered (game data).,,Basic Chest,sewer,tracker;silverpalace.gg;wiki,111304083,6000000002669,Morgue Street,2669
+2669,3380.60,804.10,-1,Канализация · Луг,2,Обычный сундук,verified,Only appears after something nearby is solved or triggered (game data).,,Basic Chest,sewer,tracker;silverpalace.gg;wiki,111304083,6000000002669,Morgue Street,2669
 2671,4493.50,1506.60,0,Феликс,16,Праздничный сундук,verified,,,Festive Chests,surface,tracker;silverpalace.gg;wiki,304003,304003,Morgue Street,2671
 2676,4091.50,1504.80,0,Феликс,49,Совместный патруль,verified,,,Joint Patrol,surface,tracker;silverpalace.gg;wiki,t11120402,5000011120402,Morgue Street,2676
 2677,2102.20,1448.10,0,Мостовой форпост,49,Совместный патруль,verified,,,Joint Patrol,surface,tracker;silverpalace.gg;wiki,t11140450,5000011140450,Morgue Street,2677
@@ -936,10 +936,10 @@ The Vault is under the stairs; Gives Unsigned Letter",,Challenger's Lockbox,surf
 3244,3746.00,3164.50,0,Страж,50,Коллективные кошмары,verified,Nigtmare,,Collective Nightmares,surface,tracker,,,,3244
 3245,1775.00,2778.00,0,Первая корона,5,Сейф,verified,"Window by the Grid Shutdown, 2468",,Challenger's Lockbox,surface,tracker;silverpalace.gg;wiki,t11244501,5000011244501,Four Crowns Street,3245
 3246,1542.40,2479.50,0,Первая корона,50,Коллективные кошмары,verified,Collective Nightmares,,Collective Nightmares,surface,tracker,,,,3246
-3247,2672.00,3231.50,-1,Канализация · Финансовый квартал,5,Сейф,verified,Code: 5418,,Challenger's Lockbox,sewer,tracker;silverpalace.gg,t61234501,,Four Crowns Street,3247
+3247,2672.00,3231.50,-1,Канализация · Центральный тороид,5,Сейф,verified,Code: 5418,,Challenger's Lockbox,sewer,tracker;silverpalace.gg,t61234501,,Four Crowns Street,3247
 3248,2939.50,2609.50,-1,Канализация · Центральный тороид,5,Сейф,verified,Code: 1458,,Challenger's Lockbox,sewer,tracker,,,,3248
 3249,3123.50,2683.90,-1,Канализация · Центральный тороид,5,Сейф,verified,Code: 5438,,Challenger's Lockbox,sewer,tracker;silverpalace.gg,t61134503,,Four Crowns Street,3249
-3250,3074.10,2644.20,-1,Канализация · Центральный тороид,6,Загадка,verified,Mini Game,,Puzzles (Mini Enigma),sewer,tracker;silverpalace.gg,t61131201,,Four Crowns Street,3250
+3250,3074.10,2644.20,-1,Канализация · Центральный тороид,7,Лабиринт,verified,Mini Game,,Wallborne Maze,sewer,tracker;silverpalace.gg,t61131201,,Four Crowns Street,3250
 3251,3226.50,2229.50,0,Центральный тороид,50,Коллективные кошмары,verified,Collective Nightmare,,Collective Nightmares,surface,tracker;silverpalace.gg;wiki,t25200301,5000025200301,Four Crowns Street,3251
 3252,4023.50,1628.00,0,Феликс,8,Настройка освещения,verified,Interact with the Tower and connect it with the other using the two orbs.,,Lighting Recalibration,surface,tracker;silverpalace.gg;wiki,t11121802,5000011121802,Morgue Street,3252
 3253,3639.40,1158.80,0,Феликс,8,Настройка освещения,verified,move orb to connect light over boxes,,Lighting Recalibration,surface,tracker,,,,3253
@@ -976,7 +976,7 @@ Code: 3842",,Challenger's Lockbox,surface,tracker;silverpalace.gg;wiki,t11124501
 3393,1941.50,601.50,0,Мостовой форпост,7,Лабиринт,verified,Use Silver-Kinesis to complete the interactive wall challenge.,,Wallborne Maze,surface,tracker;silverpalace.gg;wiki,t11141203,5000011141203,Morgue Street,3393
 3394,3242.00,2542.40,-1,Канализация · Центральный тороид,5,Сейф,verified,"In the sewer.
 Code: 4268",,Challenger's Lockbox,sewer,tracker;silverpalace.gg,t61134501,,Four Crowns Street,3394
-3395,2048.50,2652.30,-1,Канализация · Первая корона,3,Богатый сундук,verified,Safe,,Fine Chest,sewer,tracker;silverpalace.gg;wiki,111060,111060,Four Crowns Street,3395
+3395,2048.50,2652.30,-1,Канализация · Центральный тороид,3,Богатый сундук,verified,Safe,,Fine Chest,sewer,tracker;silverpalace.gg;wiki,111060,111060,Four Crowns Street,3395
 3448,4654.50,1794.50,0,Южный церковный квартал,2,Обычный сундук,verified,Basic Chest,,Basic Chest,surface,tracker;silverpalace.gg;wiki,109040,109040,Dayfair Way,3448
 3453,1633.80,2941.90,0,Первая корона,3,Богатый сундук,verified,On the rooftop,,Fine Chest,surface,tracker,,,,3453
 3454,3724.70,2020.60,0,Бутик,3,Богатый сундук,removed_on_tracker,Teasure Chests,,Fine Chest,surface,tracker,,,,3454

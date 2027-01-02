@@ -403,8 +403,8 @@ impl App {
                     }
                 });
             }
-            if self.preset() == EFFICIENT && !follow && layer == "surface" {
-                ui.label(theme::muted(t!("Маршрут включает оба слоя.", "The route includes both layers.")));
+            if self.preset() == EFFICIENT && !layer.is_empty() {
+                ui.label(theme::muted(t!("Прогресс учитывает и поверхность, и канализацию.", "Progress counts both surface and sewer targets.")));
             }
             ui.separator();
             let mut codes = self.show_codes();
@@ -531,8 +531,7 @@ impl App {
         let tall = r.height() > 550.;
         let preset = self.preset();
         let name = tr(&preset);
-        let total = self.pool.len();
-        let done = self.collected_count;
+        let RouteProgress { done, total, .. } = self.route_progress;
         let frac = done as f32 / total.max(1) as f32;
         let left = self.routes.iter().find(|route| route.name == preset).map_or(0, |route| route.left);
         let p = ui.painter().clone();
@@ -554,7 +553,11 @@ impl App {
             egui::ScrollArea::vertical().max_height(350.).show(ui, |ui| {
                 for route in &self.routes {
                     let name = tr(&route.name);
-                    let details = tf!("Осталось {} из {}", "{} of {} left", route.left, route.total);
+                    let details = if route.name == EFFICIENT {
+                        tf!("В очереди с учётом фильтров — {}", "In the filtered queue — {}", route.left)
+                    } else {
+                        tf!("Осталось {} из {}", "{} of {} left", route.left, route.total)
+                    };
                     if ui.selectable_label(route.name == preset, &name).on_hover_text(details).clicked() {
                         selected = Some(route.name.clone());
                     }
@@ -584,7 +587,14 @@ impl App {
         if small {
             p.text(pos2(r.right(), y + 15.), Align2::RIGHT_CENTER, taken, theme::regular(12.), color::TEXT_MUTED);
         } else {
-            p.text(pos2(x, y + 47.), Align2::LEFT_CENTER, tf!("Собрано {taken}", "Collected {taken}"), theme::regular(13.), color::TEXT_MUTED);
+            let label = if preset != EFFICIENT {
+                tf!("Собрано {taken}", "Collected {taken}")
+            } else if self.nav_str("district").is_empty() {
+                tf!("Город · {taken}", "City · {taken}")
+            } else {
+                tf!("Район · {taken}", "District · {taken}")
+            };
+            p.text(pos2(x, y + 47.), Align2::LEFT_CENTER, label, theme::regular(13.), color::TEXT_MUTED);
             p.text(pos2(r.right(), y + 47.), Align2::RIGHT_CENTER, theme::progress_percent(frac), theme::semibold(13.), color::ACTION);
         }
         let bar = box_at(x, bar_y, w, if small { 4. } else { 5. });
@@ -704,16 +714,37 @@ impl App {
             return;
         }
         let Some(m) = target else {
-            let label = if self.pool.is_empty() {
-                t!("Нет целей. Измените фильтры.", "No targets. Change the filters.")
-            } else if self.pool.iter().any(|m| self.st(m.id) == "review") {
+            let RouteProgress { done, total, missing } = self.route_progress;
+            let efficient = self.preset() == EFFICIENT;
+            let unfinished = efficient && (total == 0 || done < total);
+            let review = self.pool.iter().any(|m| self.st(m.id) == "review");
+            let label = if review {
                 t!("Остались метки для проверки", "Some markers need review")
+            } else if unfinished {
+                t!("Исследование не завершено", "Exploration incomplete")
+            } else if !efficient && self.pool.is_empty() {
+                t!("Нет целей. Измените фильтры.", "No targets. Change the filters.")
             } else {
                 t!("Всё собрано", "Everything collected")
             };
-            p.text(info.center(), Align2::CENTER_CENTER, label, theme::semibold(14.), color::TEXT);
+            let hint = if missing || total == 0 {
+                t!("В базе не хватает точек", "Some locations are missing from the database")
+            } else {
+                t!("Проверьте слой и фильтры целей", "Check the layer and target filters")
+            };
+            let explain = unfinished && !review && info.height() >= 44.;
+            let at = info.center() - vec2(0., if explain { 12. } else { 0. });
+            p.text(at, Align2::CENTER_CENTER, label, theme::semibold(14.), color::TEXT);
+            if explain {
+                let f = theme::regular(13.);
+                p.text(at + vec2(0., 24.), Align2::CENTER_CENTER, theme::fit_text(ui, hint, f.clone(), w), f, color::TEXT_MUTED);
+            }
             let action = box_at(x, action_y, if small { w - 50. } else { w }, 39.);
-            if self.pool.is_empty() {
+            if unfinished && !review {
+                if pad(ui, action, "explore", icon::CHART_BAR, t!("Прогресс исследования", "Exploration progress"), false).clicked() {
+                    self.dialog = Some(Dialog::Progress);
+                }
+            } else if self.pool.is_empty() {
                 if pad(ui, action, "filters", icon::SLIDERS_HORIZONTAL, t!("Настроить цели", "Adjust targets"), false).clicked() {
                     self.choose_targets();
                 }

@@ -1,4 +1,4 @@
-# SvinoPonos 2.2.8
+# SvinoPonos 2.2.9
 
 [Русский](README.md) · **English** · [Download for Windows](https://github.com/gtkdmg/svinoponos/releases) · [Hotkeys](#hotkeys) · [Build from source](#build-from-source)
 
@@ -16,7 +16,7 @@ SvinoPonos is a free, unofficial companion app. It keeps a separate progress log
 You need 64-bit Windows 10 version 2004 or later, or Windows 11.
 
 1. On the [Releases page](https://github.com/gtkdmg/svinoponos/releases), choose the archive
-   ending in `windows-x64.zip`. For 2.2.8, look for `SvinoPonos-2.2.8-windows-x64.zip`.
+   ending in `windows-x64.zip`. For 2.2.9, look for `SvinoPonos-2.2.9-windows-x64.zip`.
    The **Source code** archives are for building the app yourself.
 2. Extract the **entire archive** to a writable folder. Keep `onnxruntime.dll`,
    `onnxruntime_providers_shared.dll` and the `models` folder with both `.onnx` files next to
@@ -30,18 +30,14 @@ You need 64-bit Windows 10 version 2004 or later, or Windows 11.
 The app keeps your previous marker style. To switch from circles to icons, open
 **Settings → Minimap → Marker style → Icons by task type**.
 
-## What's new in 2.2.8
+## What's new in 2.2.9
 
-- Markers appear directly on the in-game minimap. Both maps share icons, colors, states and
-  filters. After a loading screen or a visit to the game map, markers return as soon as the app
-  has a fresh position fix.
-- You can hide the dotted line independently. The markers and the triangular pointer to distant
-  targets stay visible.
-- Tracking distinguishes the surface from the sewers more reliably after teleporting and near
-  manholes, even when a highlight covers the center of the minimap.
-- Pinned targets stay selected if they're available on the new floor. A single position jump
-  won't reset the route. If the app can only estimate movement in a tunnel, it checks again
-  after two seconds to see whether the route needs to change.
+- The 100% route now covers 1,021 objectives across both layers, including 129 Streetside
+  Gossip locations. We corrected the district or type of 22 markers.
+- The counter tracks the whole city or the selected district. When a floor runs out of
+  targets, check the remaining count and the layer and filter hints.
+- If a data update omits a task type or its district breakdown is incomplete, the app
+  uses the built-in entry for that type. Saved progress stays linked to the same markers.
 
 ## Routes and markers
 
@@ -171,14 +167,26 @@ cargo test --release --locked --test screen -- --ignored
 ```
 
 The first command also works on Linux. The remaining commands require the Windows OCR package.
-Seven tests need external frames. Five use `docs/screens`. The other two use pairs of files
-specified by `SVINOPONOS_TEST_MINIMAP` and `SVINOPONOS_TEST_MAP`, and by
-`SVINOPONOS_TEST_CROWNS_MINI` and `SVINOPONOS_TEST_CROWNS_MAP`. See the
-[positioning tests](rust/tests/locate.rs) and [sewer tests](rust/src/sewer/tests.rs)
-for the expected inputs. Once you have the files, run `cargo test --release --locked <test_name> -- --ignored`.
+The standard run checks navigation on a test map and sewer floor plans. Five additional
+[city navigation tests](rust/tests/locate.rs) require anonymized map samples kept outside
+the repository. If `rust/tests/data/navigation` exists, `build_rust.bat` runs all five
+and stops on missing files. To run them separately from the `rust` directory, use
+`cargo test --release --locked --test locate -- --ignored`.
 
-For 2.2.8, the release tag `v2.2.8` must match the version in [Cargo.toml](rust/Cargo.toml).
-Attach `SvinoPonos-2.2.8-windows-x64.zip` and `SvinoPonos-2.2.8-windows-x64.zip.sha256`
+Two additional [sewer tests](rust/src/sewer/tests.rs) require recordings from specific locations.
+Set the environment variables to the paths of two images taken at the same position.
+
+| Location and test name | Minimap | Map (M) |
+| --- | --- | --- |
+| South hall · `south_map_and_minimap_same_location` | `SVINOPONOS_TEST_MINIMAP` | `SVINOPONOS_TEST_MAP` |
+| Central Toroid · `crowns_real_room_matches_both_maps` | `SVINOPONOS_TEST_CROWNS_MINI` | `SVINOPONOS_TEST_CROWNS_MAP` |
+
+For the minimap, a 184×184 crop including the compass ring is enough. Start at pixel (98, 50)
+in a 1920×1080 frame. Keep the original dimensions and arrow position on the map screen.
+Mask the UID and personal details. Run each available pair with `cargo test --release --locked --lib <test_name> -- --ignored`.
+
+For 2.2.9, the release tag `v2.2.9` must match the version in [Cargo.toml](rust/Cargo.toml).
+Attach `SvinoPonos-2.2.9-windows-x64.zip` and `SvinoPonos-2.2.9-windows-x64.zip.sha256`
 to the release. The in-app updater needs both files.
 
 ## Authors and license

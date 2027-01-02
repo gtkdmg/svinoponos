@@ -747,11 +747,19 @@ impl Row {
 
 /// Чтение базы (utf-8 с BOM или без) с теми же умолчаниями, что в Python.
 pub fn read_rows(path: &Path) -> Result<Vec<Row>, String> {
+    read_rows_with(path, |_, _| {})
+}
+
+fn read_rows_with(path: &Path, inspect: impl FnMut(usize, &Row)) -> Result<Vec<Row>, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    parse_rows(text.trim_start_matches('\u{feff}'))
+    parse_rows_with(text.trim_start_matches('\u{feff}'), inspect)
 }
 
 pub fn parse_rows(text: &str) -> Result<Vec<Row>, String> {
+    parse_rows_with(text, |_, _| {})
+}
+
+fn parse_rows_with(text: &str, mut inspect: impl FnMut(usize, &Row)) -> Result<Vec<Row>, String> {
     let mut rd = csv::ReaderBuilder::new().flexible(true).from_reader(text.as_bytes());
     let headers: Vec<String> = rd.headers().map_err(|e| e.to_string())?.iter().map(str::to_string).collect();
     let site_col = headers.iter().position(|h| h == "site_id");
@@ -772,6 +780,8 @@ pub fn parse_rows(text: &str) -> Result<Vec<Row>, String> {
             }
         }
         let id: i64 = row.get("id").trim().parse().map_err(|_| format!("неверный id «{}»", row.get("id")))?;
+        // Синтезированные для старых файлов поля не доказывают привязку к источнику.
+        inspect(rows.len(), &row);
         if row.get("sources").is_empty() {
             row.set("sources", if id < 100000 { "tracker" } else { "local" });
         }
@@ -817,6 +827,59 @@ pub struct MergeInfo {
     pub added: Vec<usize>,
     /// индексы строк, к которым привязалась хотя бы одна точка источника (по источникам)
     pub attached: HashMap<&'static str, HashSet<usize>>,
+}
+
+/// Старая поставляемая запись → уточнённые поля исследования. Номера в журнале не меняем.
+/// Карта могла быть сдвинута, поэтому сверяем привязки к источникам, а не координаты.
+pub(crate) fn exploration_fix<'a>(id: i64, field: impl Fn(&str) -> &'a str)
+    -> Option<(&'static Row, &'static [&'static str])> {
+    // У двух загадок общий номер на картах и описание места точнее категории трекера.
+    fn previous(id: i64) -> Option<(i64, &'static str)> {
+        Some(match id {
+            32 => (17, "Центральный тороид"),
+            2078 => (16, "Набережная"),
+            2593 => (3, "Канализация · Набережная"),
+            2594 => (2, "Канализация · Набережная"),
+            2595 => (2, "Канализация · Феликс"),
+            2610 => (2, "Канализация · Бутик"),
+            2667 => (4, "Канализация · Набережная"),
+            2669 => (2, "Канализация · Набережная"),
+            3247 => (5, "Канализация · Финансовый квартал"),
+            3395 => (3, "Канализация · Первая корона"),
+            2278 => (7, ""),
+            2263 | 2269 | 2280 | 2281 | 2289 | 2300..=2304 | 3250 => (6, ""),
+            _ => return None,
+        })
+    }
+    let (old_type, zone) = previous(id)?;
+    let kind = field("type_id").trim().parse::<i64>().ok()?;
+    if kind != old_type && !(id == 2304 && kind == 9) {
+        return None;
+    }
+    let fields: &[&str] = if zone.is_empty() {
+        let (_, _, ru, en) = T.iter().find(|t| t.1 == kind)?;
+        if field("type_ru") != *ru || field("type_en") != *en {
+            return None;
+        }
+        &["type_id", "type_ru", "type_en"]
+    } else if field("zone") == zone {
+        &["zone"]
+    } else {
+        return None;
+    };
+    static FIXES: LazyLock<HashMap<i64, Row>> = LazyLock::new(|| {
+        let csv = std::str::from_utf8(crate::paths::BUNDLED_MARKERS).expect("встроенный CSV");
+        parse_rows(csv).expect("встроенная база").into_iter().filter(|r| previous(r.id()).is_some()).map(|r| (r.id(), r)).collect()
+    });
+    let r = FIXES.get(&id)?;
+    if !field("sources").split(';').any(|s| s == "tracker") || field("layer") != r.get("layer")
+        || field("tracker_id") != r.get("tracker_id")
+        || ["gg_id", "wiki_id"].iter().any(|key| !field(key).is_empty() && field(key) != r.get(key))
+        || (matches!(id, 2278 | 2304) && field("wiki_id").is_empty() && field("gg_id").is_empty())
+    {
+        return None;
+    }
+    Some((r, fields))
 }
 
 /// Номер трекера записи (колонка tracker_id).
@@ -1016,6 +1079,16 @@ pub fn merge(rows: &mut Vec<Row>, pts: &[Point]) -> MergeInfo {
                 }
             }
             "tracker" => {
+                // Уточняем общий тип только при прямой привязке. Соседняя загадка может быть другой.
+                if b.type_id() == 6 && b.get("type_ru") == "Загадка" && b.get("type_en") == "Puzzles (Mini Enigma)"
+                    && b.get("tracker_id") == p.sid && !p.sid.is_empty() && b.get("layer") == p.layer
+                    && p.type_id != 6 && match_group(p.type_id) == "puzzle"
+                {
+                    b.set("type_id", p.type_id.to_string());
+                    b.set("type_ru", p.type_ru.clone());
+                    b.set("type_en", p.type_en.clone());
+                    bump(stats, "tracker: уточнён вид загадки");
+                }
                 if !p.sewer_floor.is_empty() || b.get("tracker_id") != p.sid {
                     b.set("sewer_floor", p.sewer_floor.clone());
                 }
@@ -1684,9 +1757,22 @@ pub fn update_from_sources(base_csv: &Path, out_csv: &Path, src: &Sources, opts:
         pts.extend(got);
     }
 
-    let mut rows = read_rows(base_csv)?;
-    let orig = rows.clone();
+    let mut fixes = Vec::new();
+    let orig = read_rows_with(base_csv, |i, row| {
+        if let Some(fix) = exploration_fix(row.id(), |k| row.get(k)) {
+            fixes.push((i, fix));
+        }
+    })?;
+    let mut rows = orig.clone();
     rep.base_count = rows.len();
+    if !fixes.is_empty() {
+        lines.push(format!("Уточнены виды заданий или районы для исследования: {}", fixes.len()));
+        for (i, (reference, fields)) in fixes {
+            for &field in fields {
+                rows[i].set(field, reference.get(field));
+            }
+        }
+    }
     let info = merge(&mut rows, &pts);
     if let Some((_, data)) = &src.tracker {
         rep.tracker_gone = tracker_gone(&rows[..orig.len()], data, info.attached.get("tracker"));
@@ -2044,6 +2130,70 @@ mod tests {
         let got: Vec<i64> = tracker_points(&legacy, false, &mut unknown).iter().map(|p| p.type_id).collect();
         assert_eq!(got, vec![3]);
         assert_eq!((unknown["tracker:1 Treasure"], unknown["tracker:54"]), (1, 1));
+    }
+
+    #[test]
+    fn old_exploration_records_survive_reimport() {
+        let mut original = read_rows(&Path::new(env!("CARGO_MANIFEST_DIR")).join("data/bundled/markers_merged.csv")).unwrap();
+        original.retain(|r| matches!(r.id(), 2278 | 2304 | 2595 | 3247));
+        assert_eq!(original.len(), 4);
+        let mut legacy = original.clone();
+        for r in &mut legacy {
+            match r.id() {
+                2278 | 2304 => {
+                    let (_, id, ru, en) = t_by_id(if r.id() == 2278 { "7" } else { "6" }).unwrap();
+                    r.set("type_id", id.to_string());
+                    r.set("type_ru", *ru);
+                    r.set("type_en", *en);
+                }
+                2595 => r.set("zone", "Канализация · Феликс"),
+                3247 => r.set("zone", "Канализация · Финансовый квартал"),
+                _ => unreachable!(),
+            }
+            r.set("note", "Личная подсказка");
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("base.csv");
+        let updated = tmp.path().join("updated.csv");
+        write_rows(&path, &legacy).unwrap();
+        let raw: Value = serde_json::from_str(&fix("tracker_2026-12.json")).unwrap();
+        let src = Sources { tracker: Some((sf("silverpalacetracker.com"), raw)), ..Sources::default() };
+        update_from_sources(&path, &updated, &src, &Options::default()).unwrap();
+        assert_eq!(read_rows(&path).unwrap(), legacy);
+        let updated = read_rows(&updated).unwrap();
+        assert!(updated.len() >= original.len());
+        for (r, expected) in updated.iter().zip(&original) {
+            for k in ["id", "tracker_id", "x", "y", "zone", "type_id", "type_ru", "type_en", "hint"] {
+                assert_eq!(r.get(k), expected.get(k), "#{} / {k}", r.id());
+            }
+            assert_eq!(r.get("note"), "Личная подсказка");
+        }
+    }
+
+    #[test]
+    fn tracker_refines_only_directly_linked_generic_puzzles() {
+        let mut rows = rows_of(&[
+            "101,15,25,6,tracker,3942",
+            "102,50,60,6,tracker,8",
+            "103,70,80,7,tracker,9",
+            "104,90,95,6,tracker,10",
+        ], true);
+        rows[0].set("note", "Моя запись");
+        rows[0].set("hint", "У стены");
+        let mut raw = tracker_json(serde_json::json!([
+            m(3942, 10, 15., 25., None), m(7, 10, 50., 60., None),
+            m(9, 10, 70., 80., None), m(10, 10, 90., 95., Some("sewer-four-crowns-1")),
+        ]));
+        raw["categories"].as_array_mut().unwrap().push(serde_json::json!(
+            {"id": 10, "slug": "grid-shutdown", "name": {"en": "Grid Shutdown"}}
+        ));
+        let pts = tracker_points(&raw, false, &mut Counter::new());
+        assert_eq!(pts.len(), 4);
+        merge(&mut rows, &pts);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows.iter().map(Row::type_id).collect::<Vec<_>>(), [10, 6, 7, 6]);
+        assert_eq!((rows[0].id(), rows[0].get("type_ru"), rows[0].get("type_en")), (101, "Отключение сети", "Grid Shutdown"));
+        assert_eq!((rows[0].get("note"), rows[0].get("hint")), ("Моя запись", "У стены"));
     }
 
     #[test]

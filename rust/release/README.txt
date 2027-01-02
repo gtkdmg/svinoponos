@@ -1,4 +1,4 @@
-SvinoPonos 2.2.8 для Silver Palace
+SvinoPonos 2.2.9 для Silver Palace
 Windows 10 (версия 2004 и новее) и Windows 11, 64 бита
 
 Первый запуск
@@ -30,7 +30,7 @@ Windows 10 (версия 2004 и новее) и Windows 11, 64 бита
 
 -------------------------------------------------------------------------------
 
-SvinoPonos 2.2.8 for Silver Palace
+SvinoPonos 2.2.9 for Silver Palace
 64-bit Windows 10 (version 2004 or later) or Windows 11
 
 First run
